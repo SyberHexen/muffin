@@ -3610,6 +3610,18 @@ clutter_stage_is_redraw_queued (ClutterStage *stage)
 }
 
 /**
+ * clutter_stage_is_redraw_queued_on_view: (skip)
+ */
+gboolean
+clutter_stage_is_redraw_queued_on_view (ClutterStage     *stage,
+                                        ClutterStageView *view)
+{
+  clutter_stage_maybe_finish_queue_redraws (stage);
+
+  return clutter_stage_view_has_redraw_clip (view);
+}
+
+/**
  * clutter_stage_queue_redraw:
  * @stage: the #ClutterStage
  *

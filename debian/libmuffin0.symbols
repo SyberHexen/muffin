@@ -1141,6 +1141,7 @@ libmuffin-clutter-0.so.0 libmuffin0 #MINVER#
  clutter_stage_hide_cursor@Base 5.3.0
  clutter_stage_is_default@Base 5.3.0
  clutter_stage_is_redraw_queued@Base 5.3.0
+ clutter_stage_is_redraw_queued_on_view@Base 6.8.8
  clutter_stage_manager_get_default@Base 5.3.0
  clutter_stage_manager_get_default_stage@Base 5.3.0
  clutter_stage_manager_get_type@Base 5.3.0
