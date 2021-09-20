@@ -1611,22 +1611,6 @@ process_base_event (MetaSeatNative        *seat,
   return FALSE;
 }
 
-static ClutterScrollSource
-translate_scroll_source (enum libinput_pointer_axis_source source)
-{
-  switch (source)
-    {
-    case LIBINPUT_POINTER_AXIS_SOURCE_WHEEL:
-      return CLUTTER_SCROLL_SOURCE_WHEEL;
-    case LIBINPUT_POINTER_AXIS_SOURCE_FINGER:
-      return CLUTTER_SCROLL_SOURCE_FINGER;
-    case LIBINPUT_POINTER_AXIS_SOURCE_CONTINUOUS:
-      return CLUTTER_SCROLL_SOURCE_CONTINUOUS;
-    default:
-      return CLUTTER_SCROLL_SOURCE_UNKNOWN;
-    }
-}
-
 static ClutterInputDeviceToolType
 translate_tool_type (struct libinput_tablet_tool *libinput_tool)
 {
@@ -1821,6 +1805,40 @@ notify_discrete_axis (MetaSeatNative                *seat,
 }
 
 static void
+handle_pointer_scroll (MetaSeatNative        *seat,
+                       struct libinput_event *event,
+                       ClutterScrollSource    scroll_source)
+{
+  struct libinput_device *libinput_device = libinput_event_get_device (event);
+  ClutterInputDevice *device;
+  uint64_t time_us;
+  struct libinput_event_pointer *axis_event =
+    libinput_event_get_pointer_event (event);
+
+  device = libinput_device_get_user_data (libinput_device);
+  time_us = libinput_event_pointer_get_time_usec (axis_event);
+
+  /* libinput < 0.8 sent wheel click events with value 10. Since 0.8
+   * the value is the angle of the click in degrees. To keep
+   * backwards-compat with existing clients, we just send multiples of
+   * the click count. */
+
+  switch (scroll_source)
+    {
+    case CLUTTER_SCROLL_SOURCE_WHEEL:
+      notify_discrete_axis (seat, device, time_us, scroll_source,
+                            axis_event);
+      break;
+    case CLUTTER_SCROLL_SOURCE_FINGER:
+    case CLUTTER_SCROLL_SOURCE_CONTINUOUS:
+    case CLUTTER_SCROLL_SOURCE_UNKNOWN:
+      notify_continuous_axis (seat, device, time_us, scroll_source,
+                              axis_event);
+      break;
+    }
+}
+
+static void
 process_tablet_axis (MetaSeatNative        *seat,
                      struct libinput_event *event)
 {
@@ -2007,41 +2025,22 @@ process_device_event (MetaSeatNative        *seat,
       }
 
     case LIBINPUT_EVENT_POINTER_AXIS:
-      {
-        uint64_t time_us;
-        enum libinput_pointer_axis_source source;
-        struct libinput_event_pointer *axis_event =
-          libinput_event_get_pointer_event (event);
-        MetaSeatNative *seat;
-        ClutterScrollSource scroll_source;
+      /* This event must be ignored in favor of the SCROLL_* events */
+      handled = FALSE;
+      break;
 
-        device = libinput_device_get_user_data (libinput_device);
-        seat = meta_input_device_native_get_seat (META_INPUT_DEVICE_NATIVE (device));
+    case LIBINPUT_EVENT_POINTER_SCROLL_WHEEL:
+      handle_pointer_scroll (seat, event, CLUTTER_SCROLL_SOURCE_WHEEL);
+      break;
 
-        time_us = libinput_event_pointer_get_time_usec (axis_event);
-        source = libinput_event_pointer_get_axis_source (axis_event);
-        scroll_source = translate_scroll_source (source);
+    case LIBINPUT_EVENT_POINTER_SCROLL_FINGER:
+      handle_pointer_scroll (seat, event, CLUTTER_SCROLL_SOURCE_FINGER);
+      break;
 
-        /* libinput < 0.8 sent wheel click events with value 10. Since 0.8
-           the value is the angle of the click in degrees. To keep
-           backwards-compat with existing clients, we just send multiples of
-           the click count. */
-
-        switch (scroll_source)
-          {
-          case CLUTTER_SCROLL_SOURCE_WHEEL:
-            notify_discrete_axis (seat, device, time_us, scroll_source,
-                                  axis_event);
-            break;
-          case CLUTTER_SCROLL_SOURCE_FINGER:
-          case CLUTTER_SCROLL_SOURCE_CONTINUOUS:
-          case CLUTTER_SCROLL_SOURCE_UNKNOWN:
-            notify_continuous_axis (seat, device, time_us, scroll_source,
-                                    axis_event);
-            break;
-          }
-        break;
-      }
+    case LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS:
+      handle_pointer_scroll (seat, event,
+                             CLUTTER_SCROLL_SOURCE_CONTINUOUS);
+      break;
 
     case LIBINPUT_EVENT_TOUCH_DOWN:
       {
