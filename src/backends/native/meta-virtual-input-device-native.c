@@ -695,7 +695,8 @@ meta_virtual_input_device_native_notify_discrete_scroll (ClutterVirtualInputDevi
   meta_seat_native_notify_discrete_scroll (virtual_evdev->seat,
                                            virtual_evdev->device,
                                            time_us,
-                                           discrete_dx, discrete_dy,
+                                           discrete_dx * 120.0,
+                                           discrete_dy * 120.0,
                                            scroll_source);
 }
 
