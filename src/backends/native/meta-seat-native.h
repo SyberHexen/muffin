@@ -205,8 +205,8 @@ void meta_seat_native_notify_scroll_continuous (MetaSeatNative           *seat,
 void meta_seat_native_notify_discrete_scroll (MetaSeatNative      *seat,
                                               ClutterInputDevice  *input_device,
                                               uint64_t             time_us,
-                                              double               discrete_dx,
-                                              double               discrete_dy,
+                                              double               dx_value120,
+                                              double               dy_value120,
                                               ClutterScrollSource  source);
 
 void meta_seat_native_notify_touch_event (MetaSeatNative     *seat,
