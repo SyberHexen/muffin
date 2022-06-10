@@ -2816,11 +2816,25 @@ meta_onscreen_native_direct_scanout (CoglOnscreen *onscreen,
 
       /* Warned once per failing episode: a flip that fails keeps failing every
        * frame, and the client has no idea it is no longer reaching the plane. */
-      if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED) &&
-          !onscreen_native->warned_scanout_flip_failed)
+      if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED))
         {
-          onscreen_native->warned_scanout_flip_failed = TRUE;
-          g_warning ("Direct scanout page flip failed: %s", error->message);
+          if (!onscreen_native->warned_scanout_flip_failed)
+            {
+              onscreen_native->warned_scanout_flip_failed = TRUE;
+              g_warning ("Direct scanout page flip failed: %s", error->message);
+            }
+
+          /* The buffer isn't offered for scanout here again until attached
+           * anew (its owner listens), and the view is drawn composited
+           * instead: the flip that failed showed nothing, and the damage
+           * that came with it is spent */
+          cogl_scanout_notify_failed (scanout, onscreen);
+          if (onscreen_native->view)
+            {
+              clutter_stage_view_add_redraw_clip (CLUTTER_STAGE_VIEW (onscreen_native->view),
+                                                  NULL);
+              clutter_stage_schedule_update (CLUTTER_STAGE (meta_backend_get_stage (backend)));
+            }
         }
     }
   else

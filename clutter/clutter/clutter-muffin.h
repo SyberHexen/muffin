@@ -47,6 +47,10 @@ CLUTTER_EXPORT
 gboolean clutter_stage_view_is_redraw_queued (ClutterStageView *view);
 
 CLUTTER_EXPORT
+void clutter_stage_view_add_redraw_clip (ClutterStageView            *view,
+                                         const cairo_rectangle_int_t *clip);
+
+CLUTTER_EXPORT
 void clutter_actor_paint_as_clone_source (ClutterActor        *actor,
                                           ClutterPaintContext *paint_context);
 
