@@ -511,6 +511,10 @@ meta_wayland_buffer_attach (MetaWaylandBuffer  *buffer,
 {
   g_return_val_if_fail (buffer->resource, FALSE);
 
+  /* Attached anew, the buffer may be scanned out again where it failed */
+  if (buffer->tainted_scanout_onscreens)
+    g_hash_table_remove_all (buffer->tainted_scanout_onscreens);
+
   if (!meta_wayland_buffer_is_realized (buffer))
     {
       /* The buffer should have been realized at surface commit time */
@@ -718,9 +722,45 @@ try_acquire_egl_image_scanout (MetaWaylandBuffer *buffer,
 #endif
 }
 
+/* An onscreen is only compared, never dereferenced: a stale one only keeps
+ * the buffer composited there until it is attached again */
+static void
+on_scanout_failed (CoglScanout       *scanout,
+                   gpointer           onscreen,
+                   MetaWaylandBuffer *buffer)
+{
+  if (!buffer->tainted_scanout_onscreens)
+    buffer->tainted_scanout_onscreens = g_hash_table_new (NULL, NULL);
+
+  g_hash_table_add (buffer->tainted_scanout_onscreens, onscreen);
+}
+
+static CoglScanout *try_acquire_buffer_scanout (MetaWaylandBuffer *buffer,
+                                                CoglOnscreen      *onscreen);
+
 CoglScanout *
 meta_wayland_buffer_try_acquire_scanout (MetaWaylandBuffer *buffer,
                                          CoglOnscreen      *onscreen)
+{
+  CoglScanout *scanout;
+
+  if (buffer->tainted_scanout_onscreens &&
+      g_hash_table_contains (buffer->tainted_scanout_onscreens, onscreen))
+    return NULL;
+
+  scanout = try_acquire_buffer_scanout (buffer, onscreen);
+  if (!scanout)
+    return NULL;
+
+  g_signal_connect_object (scanout, "scanout-failed",
+                           G_CALLBACK (on_scanout_failed), buffer, 0);
+
+  return scanout;
+}
+
+static CoglScanout *
+try_acquire_buffer_scanout (MetaWaylandBuffer *buffer,
+                            CoglOnscreen      *onscreen)
 {
   switch (buffer->type)
     {
@@ -757,6 +797,7 @@ meta_wayland_buffer_finalize (GObject *object)
 {
   MetaWaylandBuffer *buffer = META_WAYLAND_BUFFER (object);
 
+  g_clear_pointer (&buffer->tainted_scanout_onscreens, g_hash_table_unref);
   g_clear_pointer (&buffer->egl_image.texture, cogl_object_unref);
 #ifdef HAVE_WAYLAND_EGLSTREAM
   g_clear_pointer (&buffer->egl_stream.texture, cogl_object_unref);

@@ -79,6 +79,9 @@ struct _MetaWaylandBuffer
     CoglTexture *texture;
   } single_pixel;
 
+  /* The onscreens a scanout of the buffer failed on, until it is attached
+   * again (meta_wayland_buffer_try_acquire_scanout ()) */
+  GHashTable *tainted_scanout_onscreens;
 };
 
 #define META_TYPE_WAYLAND_BUFFER (meta_wayland_buffer_get_type ())
