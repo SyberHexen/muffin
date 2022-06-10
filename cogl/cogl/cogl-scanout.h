@@ -19,6 +19,7 @@
 #define COGL_SCANOUT_H
 
 #include "cogl/cogl-types.h"
+#include "cogl/cogl-onscreen.h"
 
 #include <glib-object.h>
 
@@ -31,5 +32,9 @@ struct _CoglScanoutInterface
 {
     GTypeInterface parent_iface;
 };
+
+COGL_EXPORT
+void cogl_scanout_notify_failed (CoglScanout  *scanout,
+                                 CoglOnscreen *onscreen);
 
 #endif /* COGL_SCANOUT_H */
