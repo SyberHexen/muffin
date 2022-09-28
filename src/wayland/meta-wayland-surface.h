@@ -159,6 +159,10 @@ struct _MetaWaylandSurfaceState
   uint32_t color_range;
 
   GSList *subsurface_placement_ops;
+
+  struct {
+    gboolean surface_size_changed;
+  } derived;
 };
 
 struct _MetaWaylandDragDestFuncs
