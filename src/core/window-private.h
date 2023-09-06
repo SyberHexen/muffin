@@ -846,9 +846,12 @@ void meta_window_update_for_monitors_changed (MetaWindow *window);
 void meta_window_on_all_workspaces_changed (MetaWindow *window);
 
 gboolean meta_window_should_attach_to_parent (MetaWindow *window);
-gboolean meta_window_can_tile_left_right     (MetaWindow *window);
-gboolean meta_window_can_tile_top_bottom     (MetaWindow *window);
-gboolean meta_window_can_tile_corner         (MetaWindow *window);
+gboolean meta_window_can_tile_left_right     (MetaWindow *window,
+                                              int         monitor_number);
+gboolean meta_window_can_tile_top_bottom     (MetaWindow *window,
+                                              int         monitor_number);
+gboolean meta_window_can_tile_corner         (MetaWindow *window,
+                                              int         monitor_number);
 
 void meta_window_compute_tile_matches (MetaWindow *window);
 

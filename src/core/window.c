@@ -3242,6 +3242,13 @@ get_default_tile_fractions (MetaTileMode for_mode,
     }
 }
 
+static void get_tile_fractions_for_monitor (MetaWindow   *window,
+                                            MetaTileMode  tile_mode,
+                                            int           monitor,
+                                            double       *hfraction,
+                                            double       *vfraction,
+                                            gboolean     *is_valid);
+
 static void
 meta_window_get_tile_fractions (MetaWindow   *window,
                                MetaTileMode   tile_mode,
@@ -3249,12 +3256,32 @@ meta_window_get_tile_fractions (MetaWindow   *window,
                                double        *vfraction,
                                gboolean      *is_valid)
 {
+  /* The monitor the window is tiled on, chosen by the caller before tiling
+   * (the pointer's when dragging, the window's with a keybinding), as the
+   * tile area is; the pointer's if none was chosen */
+  int monitor = window->tile_monitor_number;
+
+  if (monitor < 0)
+    monitor = meta_display_get_current_monitor (window->display);
+
+  get_tile_fractions_for_monitor (window, tile_mode, monitor,
+                                  hfraction, vfraction, is_valid);
+}
+
+/* The tile fractions for a tile on the given monitor: the tile is checked
+ * against the monitor it goes on, which the caller knows */
+static void
+get_tile_fractions_for_monitor (MetaWindow   *window,
+                                MetaTileMode  tile_mode,
+                                int           monitor,
+                                double       *hfraction,
+                                double       *vfraction,
+                                gboolean     *is_valid)
+{
   MetaWindow *htile_match, *vtile_match;
   MetaRectangle client_rect, tile_area, work_area;
   double new_hfraction, new_vfraction;
-  gint monitor;
 
-  monitor = meta_display_get_current_monitor (window->display);
   meta_window_get_work_area_for_monitor (window, monitor, &work_area);
 
   /* Make sure the tile match is up-to-date and matches the
@@ -3656,7 +3683,9 @@ meta_window_can_tile_maximized (MetaWindow *window)
 }
 
 static gboolean
-is_valid_tile_mode (MetaWindow *window, MetaTileMode mode)
+is_valid_tile_mode (MetaWindow   *window,
+                    MetaTileMode  mode,
+                    int           monitor_number)
 {
   double hfraction, vfraction;
   gboolean is_valid = FALSE;
@@ -3664,27 +3693,31 @@ is_valid_tile_mode (MetaWindow *window, MetaTileMode mode)
   if (!meta_window_can_tile_maximized (window))
     return FALSE;
 
-  meta_window_get_tile_fractions (window, mode, &hfraction, &vfraction, &is_valid);
+  get_tile_fractions_for_monitor (window, mode, monitor_number,
+                                  &hfraction, &vfraction, &is_valid);
 
   return is_valid;
 }
 
 gboolean
-meta_window_can_tile_left_right (MetaWindow *window)
+meta_window_can_tile_left_right (MetaWindow *window,
+                                 int         monitor_number)
 {
-  return is_valid_tile_mode (window, META_TILE_LEFT);
+  return is_valid_tile_mode (window, META_TILE_LEFT, monitor_number);
 }
 
 gboolean
-meta_window_can_tile_top_bottom (MetaWindow *window)
+meta_window_can_tile_top_bottom (MetaWindow *window,
+                                 int         monitor_number)
 {
-  return is_valid_tile_mode (window, META_TILE_TOP);
+  return is_valid_tile_mode (window, META_TILE_TOP, monitor_number);
 }
 
 gboolean
-meta_window_can_tile_corner (MetaWindow *window)
+meta_window_can_tile_corner (MetaWindow *window,
+                             int         monitor_number)
 {
-  return is_valid_tile_mode (window, META_TILE_ULC);
+  return is_valid_tile_mode (window, META_TILE_ULC, monitor_number);
 }
 
 static void
@@ -6880,10 +6913,10 @@ update_move_maybe_tile (MetaWindow *window,
   /* Check if the cursor is in a position which triggers tiling
    * and set tile_mode accordingly.
    */
-  if (meta_window_can_tile_left_right (window) &&
+  if (meta_window_can_tile_left_right (window, logical_monitor->number) &&
            get_tile_zone_at_pointer (window, logical_monitor, work_area, x, y) == ZONE_LEFT)
     display->preview_tile_mode = META_TILE_LEFT;
-  else if (meta_window_can_tile_left_right (window) &&
+  else if (meta_window_can_tile_left_right (window, logical_monitor->number) &&
            get_tile_zone_at_pointer (window, logical_monitor, work_area, x, y) == ZONE_RIGHT)
     display->preview_tile_mode = META_TILE_RIGHT;
   else if (get_tile_zone_at_pointer (window, logical_monitor, work_area, x, y) == ZONE_TOP)
@@ -6893,24 +6926,24 @@ update_move_maybe_tile (MetaWindow *window,
         {
           display->preview_tile_mode = META_TILE_MAXIMIZED;
         }
-      else if (meta_window_can_tile_top_bottom (window))
+      else if (meta_window_can_tile_top_bottom (window, logical_monitor->number))
         {
           display->preview_tile_mode = META_TILE_TOP;
         }
     }
-  else if (meta_window_can_tile_top_bottom (window) &&
+  else if (meta_window_can_tile_top_bottom (window, logical_monitor->number) &&
            get_tile_zone_at_pointer (window, logical_monitor, work_area, x, y) == ZONE_BOTTOM)
     display->preview_tile_mode = META_TILE_BOTTOM;
-  else if (meta_window_can_tile_corner (window) && 
+  else if (meta_window_can_tile_corner (window, logical_monitor->number) && 
            get_tile_zone_at_pointer (window, logical_monitor, work_area, x, y) == (ZONE_LEFT | ZONE_TOP))
     display->preview_tile_mode = META_TILE_ULC;
-  else if (meta_window_can_tile_corner (window) && 
+  else if (meta_window_can_tile_corner (window, logical_monitor->number) && 
            get_tile_zone_at_pointer (window, logical_monitor, work_area, x, y) == (ZONE_RIGHT | ZONE_TOP))
     display->preview_tile_mode = META_TILE_URC;
-  else if (meta_window_can_tile_corner (window) && 
+  else if (meta_window_can_tile_corner (window, logical_monitor->number) && 
            get_tile_zone_at_pointer (window, logical_monitor, work_area, x, y) == (ZONE_RIGHT | ZONE_BOTTOM))
     display->preview_tile_mode = META_TILE_LRC;
-  else if (meta_window_can_tile_corner (window) && 
+  else if (meta_window_can_tile_corner (window, logical_monitor->number) && 
            get_tile_zone_at_pointer (window, logical_monitor, work_area, x, y) == (ZONE_LEFT | ZONE_BOTTOM))
     display->preview_tile_mode = META_TILE_LLC;
   else
@@ -7544,7 +7577,20 @@ meta_window_get_tile_area (MetaWindow    *window,
   tile_monitor_number = meta_window_get_current_tile_monitor_number (window);
 
   meta_window_get_work_area_for_monitor (window, tile_monitor_number, &work_area);
-  meta_window_get_tile_fractions (window, tile_mode, &hfraction, &vfraction, NULL);
+  /* The fractions for the same monitor as the area. Where the window doesn't
+   * fit, what meta_window_tile () keeps: its current fractions if it is
+   * tiled so already, else the defaults, rather than left unset */
+  if (window->tile_mode == tile_mode && window->tile_hfraction > 0)
+    {
+      hfraction = window->tile_hfraction;
+      vfraction = window->tile_vfraction;
+    }
+  else
+    {
+      get_default_tile_fractions (tile_mode, &hfraction, &vfraction);
+    }
+  get_tile_fractions_for_monitor (window, tile_mode, tile_monitor_number,
+                                  &hfraction, &vfraction, NULL);
   *tile_area = work_area;
 
   tile_area->width = round (tile_area->width * hfraction);

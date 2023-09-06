@@ -3657,15 +3657,15 @@ can_tile (MetaWindow  *window,
   switch (mode) {
     case META_TILE_LEFT:
     case META_TILE_RIGHT:
-        return meta_window_can_tile_left_right (window);
+        return meta_window_can_tile_left_right (window, window->monitor->number);
     case META_TILE_TOP:
     case META_TILE_BOTTOM:
-        return meta_window_can_tile_top_bottom (window);
+        return meta_window_can_tile_top_bottom (window, window->monitor->number);
     case META_TILE_ULC:
     case META_TILE_LLC:
     case META_TILE_URC:
     case META_TILE_LRC:
-        return meta_window_can_tile_corner (window);
+        return meta_window_can_tile_corner (window, window->monitor->number);
     case META_TILE_MAXIMIZED:
     case META_TILE_NONE:
         return TRUE;
