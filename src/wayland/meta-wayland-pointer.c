@@ -768,6 +768,34 @@ handle_button_event (MetaWaylandPointer *pointer,
   pointer->grab->interface->button (pointer->grab, event);
 }
 
+static gboolean
+maybe_filter_scroll_event (const ClutterEvent *event,
+                           int                 client_version)
+{
+  ClutterScrollSource source;
+
+  source = clutter_event_get_scroll_source (event);
+
+  switch (clutter_event_get_scroll_direction (event))
+    {
+    case CLUTTER_SCROLL_UP:
+    case CLUTTER_SCROLL_DOWN:
+    case CLUTTER_SCROLL_LEFT:
+    case CLUTTER_SCROLL_RIGHT:
+      if (source == CLUTTER_SCROLL_SOURCE_WHEEL)
+        return client_version >= WL_POINTER_AXIS_VALUE120_SINCE_VERSION;
+
+      return TRUE;
+    case CLUTTER_SCROLL_SMOOTH:
+      if (source == CLUTTER_SCROLL_SOURCE_WHEEL)
+        return client_version < WL_POINTER_AXIS_VALUE120_SINCE_VERSION;
+
+      return FALSE;
+    }
+
+  return TRUE;
+}
+
 static void
 handle_scroll_event (MetaWaylandPointer *pointer,
                      const ClutterEvent *event)
@@ -777,9 +805,6 @@ handle_scroll_event (MetaWaylandPointer *pointer,
   int x_discrete = 0, y_discrete = 0;
   int32_t x_value120 = 0, y_value120 = 0;
   enum wl_pointer_axis_source source = -1;
-
-  if (clutter_event_is_pointer_emulated (event))
-    return;
 
   switch (event->scroll.scroll_source)
     {
@@ -851,6 +876,9 @@ handle_scroll_event (MetaWaylandPointer *pointer,
       wl_resource_for_each (resource, &pointer->focus_client->pointer_resources)
         {
           int client_version = wl_resource_get_version (resource);
+
+          if (maybe_filter_scroll_event (event, client_version))
+            continue;
 
           if (client_version >= WL_POINTER_AXIS_SOURCE_SINCE_VERSION)
             wl_pointer_send_axis_source (resource, source);
