@@ -513,6 +513,7 @@ typedef enum _MetaKeyBindingAction
  * @META_KEY_BINDING_NON_MASKABLE: always active
  * @META_KEY_BINDING_IGNORE_AUTOREPEAT: do not repeat if held down
  * @META_KEY_BINDING_NO_AUTO_GRAB: not grabbed automatically
+ * @META_KEY_BINDING_TRIGGER_RELEASE: notifies on release in addition to press
  */
 typedef enum
 {
@@ -523,6 +524,7 @@ typedef enum
   META_KEY_BINDING_NON_MASKABLE = 1 << 3,
   META_KEY_BINDING_IGNORE_AUTOREPEAT = 1 << 4,
   META_KEY_BINDING_NO_AUTO_GRAB = 1 << 5,
+  META_KEY_BINDING_TRIGGER_RELEASE = 1 << 6,
 } MetaKeyBindingFlags;
 
 /**
