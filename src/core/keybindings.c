@@ -1710,7 +1710,10 @@ handle_external_grab (MetaDisplay     *display,
 {
   MetaKeyBindingManager *keys = &display->key_binding_manager;
   guint action = get_keybinding_action (keys, &binding->resolved_combo);
-  meta_display_accelerator_activate (display, action, event);
+  if (event->type == CLUTTER_KEY_RELEASE)
+    meta_display_accelerator_deactivate (display, action, event);
+  else
+    meta_display_accelerator_activate (display, action, event);
 }
 
 
@@ -1755,7 +1758,7 @@ meta_display_grab_accelerator (MetaDisplay         *display,
   grab->action = next_dynamic_keybinding_action ();
   grab->name = meta_external_binding_name_for_action (grab->action);
   grab->combo = combo;
-  grab->flags = flags;
+  grab->flags = flags | META_KEY_BINDING_TRIGGER_RELEASE;
 
   g_hash_table_insert (external_grabs, grab->name, grab);
 
@@ -1764,7 +1767,7 @@ meta_display_grab_accelerator (MetaDisplay         *display,
   binding->handler = HANDLER ("external-grab");
   binding->combo = combo;
   binding->resolved_combo = resolved_combo;
-  binding->flags = flags;
+  binding->flags = flags | META_KEY_BINDING_TRIGGER_RELEASE;
 
   g_hash_table_add (keys->key_bindings, binding);
   index_binding (keys, binding);
@@ -2096,10 +2099,6 @@ process_event (MetaDisplay          *display,
   MetaKeyBinding *binding;
   MetaKeyBindingAction action;
 
-  /* we used to have release-based bindings but no longer. */
-  if (event->type == CLUTTER_KEY_RELEASE && !allow_release)
-    return FALSE;
-
   resolved_combo.mask = mask_from_event_params (keys, event->modifier_state);
 
   strip_self_mod (event->keyval,
@@ -2107,6 +2106,33 @@ process_event (MetaDisplay          *display,
                   &resolved_combo.mask);
 
   binding = get_keybinding (keys, &resolved_combo);
+
+  /* A release only for a binding that notifies on release (or a
+   * modifier-only binding) */
+  if (event->type == CLUTTER_KEY_RELEASE && !allow_release)
+    {
+      if (binding && binding->release_pending)
+        {
+          meta_topic (META_DEBUG_KEYBINDINGS,
+                      "Running release handler for %s\n",
+                      binding->name);
+
+          invoke_handler (display, binding->handler, window, event, binding);
+          binding->release_pending = FALSE;
+        }
+      else if (binding)
+        {
+          meta_topic (META_DEBUG_KEYBINDINGS,
+                      "Ignore release for handler %s\n",
+                      binding->name);
+        }
+      else
+        {
+          return FALSE;
+        }
+
+      return TRUE;
+    }
 
   if (!binding ||
       (!window && binding->flags & META_KEY_BINDING_PER_WINDOW))
@@ -2159,6 +2185,14 @@ process_event (MetaDisplay          *display,
   display->allow_terminal_deactivation = TRUE;
 
   invoke_handler (display, binding->handler, window, event, binding);
+  if (!binding->release_pending &&
+      ((binding->flags & META_KEY_BINDING_TRIGGER_RELEASE) != 0))
+    {
+      meta_topic (META_DEBUG_KEYBINDINGS,
+                  "Preparing release for handler %s\n",
+                  binding->name);
+      binding->release_pending = TRUE;
+    }
 
   return TRUE;
 
@@ -5081,6 +5115,7 @@ meta_display_init_keys (MetaDisplay *display)
 
   handler = g_new0 (MetaKeyHandler, 1);
   handler->name = g_strdup ("external-grab");
+  handler->flags = META_KEY_BINDING_TRIGGER_RELEASE;
   handler->func = handle_external_grab;
   handler->default_func = handle_external_grab;
 
