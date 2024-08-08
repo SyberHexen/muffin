@@ -2119,19 +2119,17 @@ process_event (MetaDisplay          *display,
 
           invoke_handler (display, binding->handler, window, event, binding);
           binding->release_pending = FALSE;
+          return TRUE;
         }
       else if (binding)
         {
           meta_topic (META_DEBUG_KEYBINDINGS,
                       "Ignore release for handler %s\n",
                       binding->name);
-        }
-      else
-        {
           return FALSE;
         }
 
-      return TRUE;
+      return FALSE;
     }
 
   if (!binding ||
