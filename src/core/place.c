@@ -80,6 +80,8 @@ northwestcmp (gconstpointer a, gconstpointer b)
 static gboolean
 place_by_pointer(MetaWindow *window,
                  MetaPlacementMode placement_mode,
+                 int width,
+                 int height,
                  int *new_x,
                  int *new_y)
 {
@@ -89,11 +91,8 @@ place_by_pointer(MetaWindow *window,
 
   meta_cursor_tracker_get_pointer (cursor_tracker, &point, NULL);
 
-  MetaRectangle frame_rect;
-  meta_window_get_frame_rect (window, &frame_rect);
-
-  *new_x = (int) point.x - frame_rect.width / 2;
-  *new_y = (int) point.y - frame_rect.height / 2;
+  *new_x = (int) point.x - width / 2;
+  *new_y = (int) point.y - height / 2;
 
   if (placement_mode == META_PLACEMENT_MODE_MANUAL)
     window->move_after_placement = TRUE;
@@ -106,6 +105,8 @@ static void
 find_next_cascade (MetaWindow *window,
                    /* visible windows on relevant workspaces */
                    GList      *windows,
+                   int         width,
+                   int         height,
                    int         x,
                    int         y,
                    int        *new_x,
@@ -117,7 +118,6 @@ find_next_cascade (MetaWindow *window,
   int cascade_x, cascade_y;
   MetaRectangle titlebar_rect;
   int x_threshold, y_threshold;
-  MetaRectangle frame_rect;
   int window_width, window_height;
   int cascade_stage;
   MetaRectangle work_area;
@@ -153,9 +153,8 @@ find_next_cascade (MetaWindow *window,
 
   /* Find first cascade position that's not used. */
 
-  meta_window_get_frame_rect (window, &frame_rect);
-  window_width = frame_rect.width;
-  window_height = frame_rect.height;
+  window_width = width;
+  window_height = height;
 
   cascade_stage = 0;
   tmp = sorted;
@@ -525,6 +524,8 @@ find_first_fit (MetaWindow         *window,
                 /* visible windows on relevant workspaces */
                 GList              *windows,
                 MetaLogicalMonitor *logical_monitor,
+                int                 width,
+                int                 height,
                 int                 x,
                 int                 y,
                 int                *new_x,
@@ -541,7 +542,7 @@ find_first_fit (MetaWindow         *window,
   GList *below_sorted;
   GList *right_sorted;
   GList *tmp;
-  MetaRectangle rect;
+  MetaRectangle rect = { 0, 0, width, height };
   MetaRectangle work_area;
 
   retval = FALSE;
@@ -555,8 +556,6 @@ find_first_fit (MetaWindow         *window,
   right_sorted = g_list_copy (windows);
   right_sorted = g_list_sort (right_sorted, topmost_cmp);
   right_sorted = g_list_sort (right_sorted, leftmost_cmp);
-
-  meta_window_get_frame_rect (window, &rect);
 
 #ifdef WITH_VERBOSE_MODE
   {
@@ -700,6 +699,8 @@ void
 meta_window_place (MetaWindow        *window,
                    int                x,
                    int                y,
+                   int                new_width,
+                   int                new_height,
                    int               *new_x,
                    int               *new_y)
 {
@@ -810,9 +811,8 @@ meta_window_place (MetaWindow        *window,
 
       if (parent)
         {
-          MetaRectangle frame_rect, parent_frame_rect;
+          MetaRectangle parent_frame_rect;
 
-          meta_window_get_frame_rect (window, &frame_rect);
           meta_window_get_frame_rect (parent, &parent_frame_rect);
 
           y = parent_frame_rect.y;
@@ -820,12 +820,12 @@ meta_window_place (MetaWindow        *window,
           /* center of parent */
           x = parent_frame_rect.x + parent_frame_rect.width / 2;
           /* center of child over center of parent */
-          x -= frame_rect.width / 2;
+          x -= new_width / 2;
 
           /* "visually" center window over parent, leaving twice as
            * much space below as on top.
            */
-          y += (parent_frame_rect.height - frame_rect.height)/3;
+          y += (parent_frame_rect.height - new_height)/3;
 
           meta_topic (META_DEBUG_PLACEMENT, "Centered window %s over transient parent\n",
                       window->desc);
@@ -844,9 +844,6 @@ meta_window_place (MetaWindow        *window,
     {
       /* Center in the work area of the current monitor */
       MetaRectangle work_area;
-      MetaRectangle frame_rect;
-
-      meta_window_get_frame_rect (window, &frame_rect);
 
       /* Warning, this function is a round trip! */
       logical_monitor = meta_backend_get_current_logical_monitor (backend);
@@ -855,8 +852,8 @@ meta_window_place (MetaWindow        *window,
                                                      logical_monitor,
                                                      &work_area);
 
-      x = work_area.x + (work_area.width - frame_rect.width) / 2;
-      y = work_area.y + (work_area.height - frame_rect.height) / 2;
+      x = work_area.x + (work_area.width - new_width) / 2;
+      y = work_area.y + (work_area.height - new_height) / 2;
 
       meta_topic (META_DEBUG_PLACEMENT, "Centered window %s on monitor %d\n",
                   window->desc, logical_monitor->number);
@@ -902,17 +899,15 @@ meta_window_place (MetaWindow        *window,
       !window->fullscreen)
     {
       MetaRectangle workarea;
-      MetaRectangle frame_rect;
 
       meta_window_get_work_area_for_logical_monitor (window,
                                                      logical_monitor,
                                                      &workarea);
-      meta_window_get_frame_rect (window, &frame_rect);
 
       /* If the window is bigger than the screen, then automaximize.  Do NOT
        * auto-maximize the directions independently.  See #419810.
        */
-      if (frame_rect.width >= workarea.width && frame_rect.height >= workarea.height)
+      if (new_width >= workarea.width && new_height >= workarea.height)
         {
           window->maximize_horizontally_after_placement = TRUE;
           window->maximize_vertically_after_placement = TRUE;
@@ -930,18 +925,19 @@ meta_window_place (MetaWindow        *window,
   if (placement_mode == META_PLACEMENT_MODE_POINTER ||
       placement_mode == META_PLACEMENT_MODE_MANUAL)
     {
-      if (place_by_pointer (window, placement_mode, &x, &y))
+      if (place_by_pointer (window, placement_mode, new_width, new_height,
+                            &x, &y))
         goto done_check_denied_focus;
     }
 
 
   if (find_first_fit (window, windows,
-                      logical_monitor,
+                      logical_monitor, new_width, new_height,
                       x, y, &x, &y))
     goto done_check_denied_focus;
 
   /* No good fit? Fall back to cascading... */
-  find_next_cascade (window, windows, x, y, &x, &y);
+  find_next_cascade (window, windows, new_width, new_height, x, y, &x, &y);
 
  done_check_denied_focus:
   /* If the window is being denied focus and isn't a transient of the
@@ -973,7 +969,7 @@ meta_window_place (MetaWindow        *window,
           y = logical_monitor->rect.y;
 
           found_fit = find_first_fit (window, focus_window_list,
-                                      logical_monitor,
+                                      logical_monitor, new_width, new_height,
                                       x, y, &x, &y);
           g_list_free (focus_window_list);
     }
