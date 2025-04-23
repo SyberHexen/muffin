@@ -33,6 +33,8 @@ void meta_window_process_placement (MetaWindow        *window,
 void meta_window_place (MetaWindow *window,
                         int         x,
                         int         y,
+                        int         new_width,
+                        int         new_height,
                         int        *new_x,
                         int        *new_y);
 
