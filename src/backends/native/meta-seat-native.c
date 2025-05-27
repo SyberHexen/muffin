@@ -894,7 +894,7 @@ meta_seat_native_notify_discrete_scroll (MetaSeatNative      *seat,
   evdev_device->value120.acc_dx += dx_value120;
   evdev_device->value120.acc_dy += dy_value120;
 
-  if (abs (evdev_device->value120.acc_dx) >= 60)
+  if (dx_value120 != 0 && abs (evdev_device->value120.acc_dx) >= 60)
     {
       low_res_value = (evdev_device->value120.acc_dx / 120);
       if (low_res_value == 0)
@@ -906,7 +906,7 @@ meta_seat_native_notify_discrete_scroll (MetaSeatNative      *seat,
       evdev_device->value120.acc_dx -= (low_res_value * 120);
     }
 
-  if (abs (evdev_device->value120.acc_dy) >= 60)
+  if (dy_value120 != 0 && abs (evdev_device->value120.acc_dy) >= 60)
     {
       low_res_value = (evdev_device->value120.acc_dy / 120);
       if (low_res_value == 0)
