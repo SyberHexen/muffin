@@ -281,7 +281,9 @@ int
 meta_xwayland_get_effective_scale (void)
 {
   static int disabled = -1;
+  MetaSettings *settings = meta_backend_get_settings (meta_get_backend ());
   MetaMonitorManager *monitor_manager;
+  float scaling_factor;
   float highest = 1.0f;
   GList *l;
 
@@ -296,6 +298,9 @@ meta_xwayland_get_effective_scale (void)
 
   if (disabled || !meta_is_stage_views_scaled ())
     return 1;
+
+  if (meta_settings_get_xwayland_scaling_factor (settings, &scaling_factor))
+    return MAX (1, (int) roundf (scaling_factor));
 
   monitor_manager = meta_monitor_manager_get ();
   if (!monitor_manager)
