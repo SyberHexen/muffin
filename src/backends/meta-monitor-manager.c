@@ -1078,6 +1078,10 @@ meta_monitor_manager_constructed (GObject *object)
                       "experimental-features-changed",
                       G_CALLBACK (experimental_features_changed),
                       manager);
+  g_signal_connect_object (settings,
+                           "xwayland-scaling-factor-changed",
+                           G_CALLBACK (meta_monitor_manager_ensure_configured),
+                           manager, G_CONNECT_SWAPPED);
 
   monitor_manager_setup_dbus_config_handlers (manager);
 
