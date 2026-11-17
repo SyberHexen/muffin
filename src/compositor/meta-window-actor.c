@@ -1062,6 +1062,19 @@ meta_window_actor_pre_paint (MetaWindowActor *self)
   META_WINDOW_ACTOR_GET_CLASS (self)->pre_paint (self);
 }
 
+/* The stage is about to draw the monitors chosen for this update */
+void
+meta_window_actor_before_paint (MetaWindowActor *self)
+{
+  MetaWindowActorClass *klass = META_WINDOW_ACTOR_GET_CLASS (self);
+
+  if (meta_window_actor_is_destroyed (self))
+    return;
+
+  if (klass->before_paint)
+    klass->before_paint (self);
+}
+
 void
 meta_window_actor_post_paint (MetaWindowActor *self)
 {

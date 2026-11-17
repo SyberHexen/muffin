@@ -130,6 +130,7 @@ typedef struct _MetaCompositorPrivate
   guint post_paint_func_id;
 
   gulong stage_presented_id;
+  gulong stage_before_paint_id;
   gulong stage_after_paint_id;
 
   ClutterActor *stage;
@@ -555,6 +556,19 @@ meta_end_modal_for_plugin (MetaCompositor *compositor,
 }
 
 static void
+before_stage_paint (ClutterStage *stage,
+                    gpointer      data)
+{
+  MetaCompositor *compositor = data;
+  MetaCompositorPrivate *priv =
+    meta_compositor_get_instance_private (compositor);
+  GList *l;
+
+  for (l = priv->windows; l; l = l->next)
+    meta_window_actor_before_paint (l->data);
+}
+
+static void
 after_stage_paint (ClutterStage *stage,
                    gpointer      data)
 {
@@ -765,6 +779,10 @@ meta_compositor_do_manage (MetaCompositor  *compositor,
    * connections to ::after-paint, connect() vs. connect_after() doesn't
    * matter.
    */
+  priv->stage_before_paint_id =
+    g_signal_connect (priv->stage, "before-paint",
+                      G_CALLBACK (before_stage_paint), compositor);
+
   priv->stage_after_paint_id =
     g_signal_connect_after (priv->stage, "after-paint",
                             G_CALLBACK (after_stage_paint), compositor);
@@ -1751,6 +1769,7 @@ meta_compositor_dispose (GObject *object)
 
   g_clear_pointer (&priv->laters, meta_laters_free);
 
+  g_clear_signal_handler (&priv->stage_before_paint_id, priv->stage);
   g_clear_signal_handler (&priv->stage_after_paint_id, priv->stage);
   g_clear_signal_handler (&priv->stage_presented_id, priv->stage);
 
