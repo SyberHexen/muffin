@@ -61,7 +61,7 @@ Build-Depends:
         meson (>= 1.0.0),
         pkgconf,
         systemd-dev [linux-any],
-        wayland-protocols (>= 1.38) [linux-any],
+        wayland-protocols (>= 1.50) [linux-any],
         xauth <!nocheck>,
         xcvt [linux-any],
         xkb-data,
