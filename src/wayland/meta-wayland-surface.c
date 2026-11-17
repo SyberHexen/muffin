@@ -150,6 +150,33 @@ meta_wayland_buffer_ref_new (void)
   return buffer_ref;
 }
 
+/* @buffer_ref is done with its buffer: the commits it held it for may have
+ * it back */
+static void
+signal_buffer_ref_release_points (MetaWaylandBufferRef *buffer_ref)
+{
+  g_autoptr (GPtrArray) release_points =
+    g_steal_pointer (&buffer_ref->release_points);
+  guint i;
+
+  if (!release_points)
+    return;
+
+  for (i = 0; i < release_points->len; i++)
+    meta_wayland_sync_point_release (release_points->pdata[i],
+                                     buffer_ref->buffer);
+}
+
+void
+meta_wayland_surface_state_set_release_point (MetaWaylandSurfaceState *state,
+                                              MetaWaylandSyncPoint    *release_point)
+{
+  /* An earlier attach's point, never applied: its buffer is unused */
+  if (state->release_point)
+    meta_wayland_sync_point_release (state->release_point, NULL);
+  state->release_point = release_point;
+}
+
 static MetaWaylandBufferRef *
 meta_wayland_buffer_ref_ref (MetaWaylandBufferRef *buffer_ref)
 {
@@ -163,6 +190,7 @@ meta_wayland_buffer_ref_unref (MetaWaylandBufferRef *buffer_ref)
   if (g_ref_count_dec (&buffer_ref->ref_count))
     {
       g_warn_if_fail (buffer_ref->use_count == 0);
+      signal_buffer_ref_release_points (buffer_ref);
       g_clear_object (&buffer_ref->buffer);
       g_free (buffer_ref);
     }
@@ -186,6 +214,9 @@ meta_wayland_buffer_ref_dec_use_count (MetaWaylandBufferRef *buffer_ref)
   g_return_if_fail (buffer);
 
   buffer_ref->use_count--;
+
+  if (buffer_ref->use_count == 0)
+    signal_buffer_ref_release_points (buffer_ref);
 
   if (buffer_ref->use_count == 0 && buffer->resource)
     wl_buffer_send_release (buffer->resource);
@@ -501,6 +532,11 @@ meta_wayland_surface_state_clear (MetaWaylandSurfaceState *state)
 {
   MetaWaylandFrameCallback *cb, *next;
 
+  /* A commit dropped before it was applied never used its buffer */
+  if (state->release_point)
+    meta_wayland_sync_point_release (g_steal_pointer (&state->release_point),
+                                     NULL);
+
   g_clear_pointer (&state->surface_damage, cairo_region_destroy);
   g_clear_pointer (&state->buffer_damage, cairo_region_destroy);
   g_clear_pointer (&state->input_region, cairo_region_destroy);
@@ -541,6 +577,8 @@ meta_wayland_surface_state_merge_into (MetaWaylandSurfaceState *from,
 
       to->newly_attached = TRUE;
       to->buffer = from->buffer;
+      meta_wayland_surface_state_set_release_point (to,
+                                                    g_steal_pointer (&from->release_point));
     }
 
   to->dx = from->dx;
@@ -727,6 +765,15 @@ meta_wayland_surface_apply_state (MetaWaylandSurface      *surface,
 
       if (state->buffer)
         meta_wayland_surface_ref_buffer_use_count (surface);
+
+      /* This reference holds the buffer for the commit from now on */
+      if (state->release_point && state->buffer)
+        {
+          if (!surface->buffer_ref->release_points)
+            surface->buffer_ref->release_points = g_ptr_array_new ();
+          g_ptr_array_add (surface->buffer_ref->release_points,
+                           g_steal_pointer (&state->release_point));
+        }
 
       if (state->buffer)
         {
@@ -959,6 +1006,10 @@ meta_wayland_surface_commit (MetaWaylandSurface *surface)
   if (pending->buffer &&
       !meta_wayland_buffer_is_realized (pending->buffer))
     meta_wayland_buffer_realize (pending->buffer);
+
+  if (!meta_wayland_linux_drm_syncobj_commit (surface, pending->buffer,
+                                              pending->newly_attached))
+    return;
 
   /*
    * If this is a sub-surface and it is in effective synchronous mode, only
@@ -1584,6 +1635,7 @@ wl_surface_destructor (struct wl_resource *resource)
 
   g_signal_emit (surface, surface_signals[SURFACE_DESTROY], 0);
 
+  meta_wayland_linux_drm_syncobj_surface_destroyed (surface);
   g_clear_object (&surface->scanout_candidate);
   g_clear_object (&surface->role);
 

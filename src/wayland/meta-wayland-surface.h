@@ -32,6 +32,7 @@
 #include "meta/meta-cursor-tracker.h"
 #include "wayland/meta-wayland-pointer-constraints.h"
 #include "wayland/meta-wayland-types.h"
+#include "wayland/meta-wayland-linux-drm-syncobj.h"
 
 #define META_TYPE_WAYLAND_SURFACE (meta_wayland_surface_get_type ())
 G_DECLARE_FINAL_TYPE (MetaWaylandSurface,
@@ -86,6 +87,9 @@ struct _MetaWaylandSurfaceState
   gboolean newly_attached;
   MetaWaylandBuffer *buffer;
   gulong buffer_destroy_handler_id;
+  /* The commit's explicit sync release point, taken on by the buffer's
+   * reference when the state is applied */
+  MetaWaylandSyncPoint *release_point;
   int32_t dx;
   int32_t dy;
 
@@ -150,6 +154,10 @@ typedef struct _MetaWaylandBufferRef
   grefcount ref_count;
   MetaWaylandBuffer *buffer;
   unsigned int use_count;
+  /* The explicit sync release points of the commits this reference holds
+   * the buffer for: signalled when it is done with it, not when another
+   * reference to the same buffer is */
+  GPtrArray *release_points;
 } MetaWaylandBufferRef;
 
 struct _MetaWaylandSurface
@@ -191,6 +199,9 @@ struct _MetaWaylandSurface
     /* Last preferred_scale sent; exact, 0.0 if none or if the object died. */
     double sent_scale;
   } fractional_scale;
+
+  /* wp_linux_drm_syncobj_v1 */
+  MetaWaylandSyncobjSurface *drm_syncobj;
 
   /* Buffer renderer state. */
   gboolean buffer_held;
@@ -423,5 +434,8 @@ meta_get_first_subsurface_node (MetaWaylandSurface *surface)
   for (GNode *G_PASTE(__n, __LINE__) = meta_get_first_subsurface_node ((surface)); \
        (subsurface = (G_PASTE (__n, __LINE__) ? G_PASTE (__n, __LINE__)->data : NULL)); \
        G_PASTE (__n, __LINE__) = meta_get_next_subsurface_sibling (G_PASTE (__n, __LINE__)))
+
+void meta_wayland_surface_state_set_release_point (MetaWaylandSurfaceState *state,
+                                                   MetaWaylandSyncPoint    *release_point);
 
 #endif

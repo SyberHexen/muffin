@@ -30,6 +30,7 @@
 
 #include "cogl/cogl.h"
 #include "wayland/meta-wayland-types.h"
+#include "wayland/meta-wayland-linux-drm-syncobj.h"
 #include "wayland/meta-wayland-egl-stream.h"
 #include "wayland/meta-wayland-dma-buf.h"
 #include "wayland/meta-wayland-single-pixel-buffer.h"
@@ -77,6 +78,7 @@ struct _MetaWaylandBuffer
     MetaWaylandSinglePixelBuffer *single_pixel_buffer;
     CoglTexture *texture;
   } single_pixel;
+
 };
 
 #define META_TYPE_WAYLAND_BUFFER (meta_wayland_buffer_get_type ())
