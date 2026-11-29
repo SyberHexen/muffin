@@ -144,8 +144,12 @@ meta_wayland_dma_buf_import_sync_file (MetaWaylandDmaBufBuffer *dma_buf,
   return imported;
 }
 
+/* The fences of @dma_buf's buffers in a sync_file: those a reader has to
+ * wait for (the writes) with DMA_BUF_SYNC_READ, those a writer has to wait
+ * for (every use) with DMA_BUF_SYNC_WRITE; -1 if not possible */
 int
-meta_wayland_dma_buf_export_sync_file (MetaWaylandDmaBufBuffer *dma_buf)
+meta_wayland_dma_buf_export_sync_file (MetaWaylandDmaBufBuffer *dma_buf,
+                                       uint32_t                 flags)
 {
   int merged_fd = -1;
   int i;
@@ -153,7 +157,7 @@ meta_wayland_dma_buf_export_sync_file (MetaWaylandDmaBufBuffer *dma_buf)
   for (i = 0; i < META_WAYLAND_DMA_BUF_MAX_FDS; i++)
     {
       struct dma_buf_export_sync_file export = {
-        .flags = DMA_BUF_SYNC_WRITE,
+        .flags = flags,
         .fd = -1,
       };
 

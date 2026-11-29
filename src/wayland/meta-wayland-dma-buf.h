@@ -72,6 +72,7 @@ meta_wayland_dma_buf_try_acquire_scanout (MetaWaylandDmaBufBuffer *dma_buf,
 gboolean meta_wayland_dma_buf_import_sync_file (MetaWaylandDmaBufBuffer *dma_buf,
                                                 int                      sync_fd);
 
-int meta_wayland_dma_buf_export_sync_file (MetaWaylandDmaBufBuffer *dma_buf);
+int meta_wayland_dma_buf_export_sync_file (MetaWaylandDmaBufBuffer *dma_buf,
+                                           uint32_t                 flags);
 
 #endif /* META_WAYLAND_DMA_BUF_H */
