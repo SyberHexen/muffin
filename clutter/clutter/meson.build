@@ -336,6 +336,7 @@ cdata.set('CLUTTER_DRIVERS', '"*"')
 cdata.set('HAVE_EVDEV', have_native_backend)
 cdata.set('HAVE_LIBWACOM', have_libwacom)
 cdata.set('HAVE_PANGO_FT2', have_pango_ft2)
+cdata.set('HAVE_TIMERFD', cc.has_header_symbol('sys/timerfd.h', 'timerfd_create'))
 
 clutter_build_config_h = configure_file(
   input: 'clutter-build-config.h.meson',
