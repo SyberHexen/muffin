@@ -24,7 +24,10 @@
 
 #include <errno.h>
 #include <gbm.h>
+#include <glib-unix.h>
 #include <string.h>
+#include <sys/timerfd.h>
+#include <unistd.h>
 #include <drm_fourcc.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -1168,6 +1171,9 @@ process_entries (MetaKmsImpl     *impl,
  * MUFFIN_DEBUG_ATOMIC_CURSOR=0 disables it.
  */
 typedef struct _AtomicDevice AtomicDevice;
+typedef struct _AtomicCommit AtomicCommit;
+
+static void atomic_commit_free (AtomicCommit *commit);
 
 typedef struct _AtomicCrtc
 {
@@ -1212,7 +1218,32 @@ typedef struct _AtomicCrtc
   gboolean color_dirty;
   int color_size;
   uint16_t *color_ramp;         /* red, green, blue */
+  /* Counts the gamma updates: a commit carrying an older one (a held page
+   * flip retried at a later deadline) leaves the newer one waiting, rather
+   * than marking it sent */
+  guint color_generation;
+
+  /* Commits at the CRTC's deadline, shortly before its next vertical blank
+   * (see "Deadline commits"): a timerfd, and the page flip waiting for it */
+  int deadline_fd;
+  GSource *deadline_source;
+  gboolean vrr_enabled;
+  AtomicCommit *held_commit;
+  MetaKmsPageFlipData *held_page_flip_data;
+  int held_retries;
+
+  /* MUFFIN_DEBUG_KMS_ATOMIC=1 */
+  struct {
+    int64_t window_start_us;
+    int held;
+    int late;
+    int retried;
+    int cursor;
+  } deadline_stats;
 } AtomicCrtc;
+
+static void discard_held_atomic_commit (AtomicCrtc   *ac,
+                                        const GError *error);
 
 struct _AtomicDevice
 {
@@ -1233,6 +1264,15 @@ static void
 atomic_crtc_free (gpointer data)
 {
   AtomicCrtc *ac = data;
+
+  discard_held_atomic_commit (ac, NULL);
+  if (ac->deadline_source)
+    {
+      g_source_destroy (ac->deadline_source);
+      g_clear_pointer (&ac->deadline_source, g_source_unref);
+    }
+  if (ac->deadline_fd > 0)
+    close (ac->deadline_fd);
 
   if (ac->source)
     {
@@ -1270,6 +1310,15 @@ atomic_device_disable (AtomicDevice *adev,
   g_warning ("Atomic mode setting disabled: %s failed: %s",
              what, g_strerror (-ret));
   adev->disabled = TRUE;
+
+  {
+    GHashTableIter iter;
+    gpointer value;
+
+    g_hash_table_iter_init (&iter, adev->crtcs);
+    while (g_hash_table_iter_next (&iter, NULL, &value))
+      discard_held_atomic_commit (value, NULL);
+  }
   meta_kms_device_set_uses_atomic_mode_setting_in_impl (adev->device, FALSE);
   /* The cursor renderer then falls back to a software cursor */
   meta_kms_device_set_has_atomic_cursor_in_impl (adev->device, FALSE);
@@ -1403,6 +1452,21 @@ get_atomic_crtc (AtomicDevice  *adev,
     PLANE_PROP (prop_crtc_h, ac->plane_id, "CRTC_H");
 
 #undef PLANE_PROP
+
+  {
+    drmModeObjectProperties *props =
+      drmModeObjectGetProperties (fd, ac->crtc_id, DRM_MODE_OBJECT_CRTC);
+    uint32_t vrr_prop_id = meta_kms_crtc_get_vrr_enabled_prop_id (crtc);
+    uint32_t i;
+
+    for (i = 0; props && vrr_prop_id && i < props->count_props; i++)
+      {
+        if (props->props[i] == vrr_prop_id)
+          ac->vrr_enabled = props->prop_values[i] != 0;
+      }
+    if (props)
+      drmModeFreeObjectProperties (props);
+  }
 
   return ac->usable ? ac : NULL;
 }
@@ -1555,33 +1619,77 @@ add_atomic_crtc_color (AtomicCrtc       *ac,
   return TRUE;
 }
 
+/* A request carrying @ac's gamma of @generation went through: it is sent,
+ * unless a newer one came after it was added */
+static void
+atomic_crtc_color_committed (AtomicCrtc *ac,
+                             guint       generation)
+{
+  if (generation == ac->color_generation)
+    ac->color_dirty = FALSE;
+}
+
+static gboolean arm_atomic_crtc_deadline (MetaKmsImplSimple *impl_simple,
+                                          AtomicCrtc        *ac);
+
+static void
+send_atomic_cursor_commit (MetaKmsImplSimple *impl_simple,
+                           AtomicCrtc        *ac,
+                           gboolean           at_deadline);
+
 static gboolean
 atomic_cursor_commit_timeout (gpointer user_data)
 {
   AtomicCommitData *data = user_data;
   AtomicCrtc *ac = data->ac;
+
+  g_clear_pointer (&ac->source, g_source_unref);
+  send_atomic_cursor_commit (data->impl_simple, ac, FALSE);
+
+  return G_SOURCE_REMOVE;
+}
+
+/* Sends the waiting cursor state and gamma update of @ac on their own: at
+ * its deadline, or else after a delay (see schedule_atomic_cursor_commit()) */
+static void
+send_atomic_cursor_commit (MetaKmsImplSimple *impl_simple,
+                           AtomicCrtc        *ac,
+                           gboolean           at_deadline)
+{
   drmModeAtomicReq *req;
   GArray *color_blobs;
   gboolean color_added;
+  guint color_generation;
   int64_t frame_us;
   int ret;
 
-  g_clear_pointer (&ac->source, g_source_unref);
+  /* The deadline takes over from a timer left waiting: it sends now, or
+   * waits anew below, rather than leaving the timer to commit outside the
+   * deadline later, in the way of the next page flip */
+  if (at_deadline && ac->source)
+    {
+      g_source_destroy (ac->source);
+      g_clear_pointer (&ac->source, g_source_unref);
+    }
+
   if ((!ac->dirty && !ac->color_dirty) || ac->adev->disabled)
-    return G_SOURCE_REMOVE;
+    return;
 
   /* A page flip in flight, or waiting to be retried, would be refused
    * (EBUSY) behind this commit, and this one behind it: leave the cursor
    * state to the flip (atomic_page_flip()), or to the commit sent once it
    * is done (atomic_crtc_flipped()). Not for longer than a few frames, in
    * case the flip is dropped. */
-  frame_us = atomic_crtc_frame_us (data->impl_simple, ac);
+  frame_us = atomic_crtc_frame_us (impl_simple, ac);
   if (ac->flip_issued_us &&
       g_get_monotonic_time () - ac->flip_issued_us < 4 * frame_us)
     {
-      schedule_atomic_cursor_commit_after (data->impl_simple, ac,
+      /* Sent at the deadline after the flip's (atomic_crtc_flipped()), or,
+       * if the flip never completes, once it is given up on: checked again
+       * a frame later, at a deadline too, or nothing would send it */
+      schedule_atomic_cursor_commit_after (impl_simple, ac,
                                            (guint) (frame_us / 1000) + 1);
-      return G_SOURCE_REMOVE;
+      return;
     }
 
   req = drmModeAtomicAlloc ();
@@ -1589,10 +1697,11 @@ atomic_cursor_commit_timeout (gpointer user_data)
     {
       drmModeAtomicFree (req);
       atomic_device_disable (ac->adev, "drmModeAtomicAddProperty", -ENOMEM);
-      return G_SOURCE_REMOVE;
+      return;
     }
 
   color_blobs = g_array_new (FALSE, FALSE, sizeof (uint32_t));
+  color_generation = ac->color_generation;
   if (ac->color_dirty && !add_atomic_crtc_color (ac, req, color_blobs))
     {
       g_warning ("Dropping CRTC %u's color update", ac->crtc_id);
@@ -1611,7 +1720,7 @@ atomic_cursor_commit_timeout (gpointer user_data)
       if (ret == 0)
         {
           meta_kms_crtc_color_state_committed (ac->crtc);
-          ac->color_dirty = FALSE;
+          atomic_crtc_color_committed (ac, color_generation);
         }
       else
         {
@@ -1623,14 +1732,17 @@ atomic_cursor_commit_timeout (gpointer user_data)
     {
       if (ac->dirty)
         atomic_crtc_committed (ac);
+      if (at_deadline)
+        ac->deadline_stats.cursor++;
     }
   else if (ret == -EBUSY)
     {
       /* The previous commit isn't done: try again a frame later, rather
        * than at once over and over, which kept page flips of the CRTC
        * refused for hundreds of milliseconds */
-      schedule_atomic_cursor_commit_after (data->impl_simple, ac,
-                                           (guint) (frame_us / 1000) + 1);
+      if (!at_deadline || !arm_atomic_crtc_deadline (impl_simple, ac))
+        schedule_atomic_cursor_commit_after (impl_simple, ac,
+                                             (guint) (frame_us / 1000) + 1);
     }
   else if (ret == -EINVAL)
     {
@@ -1645,8 +1757,6 @@ atomic_cursor_commit_timeout (gpointer user_data)
     {
       atomic_device_disable (ac->adev, "cursor drmModeAtomicCommit", ret);
     }
-
-  return G_SOURCE_REMOVE;
 }
 
 /*
@@ -1679,10 +1789,15 @@ schedule_atomic_cursor_commit_after (MetaKmsImplSimple *impl_simple,
   g_source_attach (ac->source, g_main_context_get_thread_default ());
 }
 
+/* At the CRTC's deadline, if it has one; otherwise at once, or after two
+ * frames while it is flipping */
 static void
 schedule_atomic_cursor_commit (MetaKmsImplSimple *impl_simple,
                                AtomicCrtc        *ac)
 {
+  if (arm_atomic_crtc_deadline (impl_simple, ac))
+    return;
+
   schedule_atomic_cursor_commit_after (impl_simple, ac, 0);
 }
 
@@ -2026,12 +2141,14 @@ mode_set_color_properties (MetaKmsUpdate     *update,
  *   properties blocks, so it doesn't fail on a flip in flight.
  * - An update with only the cursor goes out as before (see
  *   schedule_atomic_cursor_commit()).
+ * - Non-blocking page flips, the cursor and waiting gamma updates go out
+ *   at the CRTC's deadline (see "Deadline commits").
  */
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (MetaKmsPageFlipData,
                                meta_kms_page_flip_data_unref)
 
-typedef struct _AtomicCommit
+struct _AtomicCommit
 {
   AtomicDevice *adev;
   MetaKmsCrtc *crtc;            /* NULL: the whole device */
@@ -2040,13 +2157,15 @@ typedef struct _AtomicCommit
   GList *color_crtcs;           /* CRTCs with color state added */
   GList *cursor_crtcs;          /* AtomicCrtc with cursor state added */
   GList *color_acs;             /* AtomicCrtc with a waiting gamma added */
+  GHashTable *color_generations; /* AtomicCrtc -> the gamma generation added */
   MetaKmsPageFlip *page_flip;   /* of a commit for one CRTC */
   GList *page_flips;            /* all in the commit */
   GList *hdr_refusals;          /* HdrRefusal: sent SDR, once it goes out */
   gboolean allow_modeset;
   gboolean blocking;
+  gboolean held;                /* waits for its CRTC's deadline */
   GString *log;                 /* MUFFIN_DEBUG_KMS_ATOMIC=1 */
-} AtomicCommit;
+};
 
 static gboolean
 is_kms_atomic_debug (void)
@@ -2088,6 +2207,34 @@ typedef struct _HdrRefusal
 } HdrRefusal;
 
 static void
+atomic_commit_free_unless_held (gpointer data)
+{
+  AtomicCommit *commit = data;
+
+  if (!commit->held)
+    atomic_commit_free (commit);
+}
+
+/* @ac's waiting gamma, of its current generation, goes with @commit */
+static void
+atomic_commit_add_color_ac (AtomicCommit *commit,
+                            AtomicCrtc   *ac)
+{
+  commit->color_acs = g_list_prepend (commit->color_acs, ac);
+  if (!commit->color_generations)
+    commit->color_generations = g_hash_table_new (NULL, NULL);
+  g_hash_table_insert (commit->color_generations, ac,
+                       GUINT_TO_POINTER (ac->color_generation));
+}
+
+static guint
+atomic_commit_get_color_generation (AtomicCommit *commit,
+                                    AtomicCrtc   *ac)
+{
+  return GPOINTER_TO_UINT (g_hash_table_lookup (commit->color_generations, ac));
+}
+
+static void
 atomic_commit_free (AtomicCommit *commit)
 {
   drmModeAtomicFree (commit->req);
@@ -2096,6 +2243,7 @@ atomic_commit_free (AtomicCommit *commit)
   g_list_free (commit->color_crtcs);
   g_list_free (commit->cursor_crtcs);
   g_list_free (commit->color_acs);
+  g_clear_pointer (&commit->color_generations, g_hash_table_unref);
   g_list_free (commit->page_flips);
   g_list_free_full (commit->hdr_refusals, g_free);
   if (commit->log)
@@ -2543,7 +2691,7 @@ add_crtc_gamma (AtomicCommit       *commit,
       g_hash_table_lookup (commit->adev->crtcs, gamma->crtc) : NULL;
 
     if (ac)
-      commit->color_acs = g_list_prepend (commit->color_acs, ac);
+      atomic_commit_add_color_ac (commit, ac);
   }
 
   ATOMIC_LOG (commit, " color[crtc %u %s]", meta_kms_crtc_get_id (gamma->crtc),
@@ -2634,6 +2782,16 @@ build_atomic_commit (AtomicCommit   *commit,
         continue;
 
       commit->blocking = TRUE;
+      if (crtc_property->prop_id ==
+          meta_kms_crtc_get_vrr_enabled_prop_id (crtc_property->crtc))
+        {
+          AtomicCrtc *ac = g_hash_table_lookup (commit->adev->crtcs,
+                                                crtc_property->crtc);
+
+          if (ac)
+            ac->vrr_enabled = crtc_property->value != 0;
+        }
+
       if (drmModeAtomicAddProperty (commit->req,
                                     meta_kms_crtc_get_id (crtc_property->crtc),
                                     crtc_property->prop_id,
@@ -2675,7 +2833,7 @@ build_atomic_commit (AtomicCommit   *commit,
               return FALSE;
             }
           commit->color_crtcs = g_list_prepend (commit->color_crtcs, ac->crtc);
-          commit->color_acs = g_list_prepend (commit->color_acs, ac);
+          atomic_commit_add_color_ac (commit, ac);
         }
     }
 
@@ -2702,6 +2860,325 @@ build_atomic_commit (AtomicCommit   *commit,
     }
 
   return TRUE;
+}
+
+/*
+ * Deadline commits.
+ *
+ * Each CRTC's commits go out at its deadline, a little before its next
+ * vertical blank starts (when the hardware takes the new state), as in
+ * Mutter and KWin: a page flip waits for it (once a test commit says it's
+ * accepted, so that a refused buffer is still reported at once), and the
+ * cursor state and gamma update waiting then go with it, or in a commit of
+ * their own; so the cursor is where the pointer is at the last moment, and
+ * there's one commit per refresh. A page flip that comes after the
+ * deadline, an asynchronous one, one with VRR (no fixed refresh) and one
+ * of a CRTC whose vertical blanks can't be told go out at once.
+ */
+
+/* Time before the vertical blank the commit is sent at, for it to be
+ * committed in time */
+#define DEADLINE_EVASION_US 1000
+
+/* How often a page flip refused at its deadline (the CRTC still busy) is
+ * tried again, at the next ones */
+#define HELD_COMMIT_MAX_RETRIES 4
+
+/*
+ * The deadline of @ac's next vertical blank, or (@next_one) of the first
+ * one whose deadline is still to come; FALSE if not known.
+ */
+static gboolean
+get_atomic_crtc_deadline (MetaKmsImplSimple *impl_simple,
+                          AtomicCrtc        *ac,
+                          gboolean           next_one,
+                          int64_t           *deadline_us)
+{
+  CachedModeSet *cached_mode_set = get_cached_mode_set (impl_simple, ac->crtc);
+  drmModeModeInfo *mode;
+  uint64_t sequence, vblank_ns;
+  int64_t frame_us, vblank_us, lead_us, next_us, now_us;
+
+  if (ac->vrr_enabled || !cached_mode_set || !cached_mode_set->drm_mode)
+    return FALSE;
+
+  mode = cached_mode_set->drm_mode;
+  if (mode->clock == 0 || mode->htotal == 0 ||
+      mode->vtotal <= mode->vdisplay ||
+      (mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN)))
+    return FALSE;
+
+  /* The last vertical blank's timestamp: the end of it, when the frame
+   * then taken started to show */
+  if (drmCrtcGetSequence (ac->adev->fd, ac->crtc_id, &sequence, &vblank_ns) != 0)
+    return FALSE;
+
+  frame_us = (int64_t) mode->htotal * mode->vtotal * 1000 / mode->clock;
+  vblank_us = (int64_t) mode->htotal * (mode->vtotal - mode->vdisplay) *
+              1000 / mode->clock;
+  if (frame_us <= 0)
+    return FALSE;
+
+  lead_us = vblank_us + DEADLINE_EVASION_US;
+  now_us = g_get_monotonic_time ();
+  next_us = (int64_t) (vblank_ns / 1000) + frame_us;
+  if (next_us <= now_us)
+    next_us += ((now_us - next_us) / frame_us + 1) * frame_us;
+  if (next_one && next_us - lead_us <= now_us)
+    next_us += frame_us;
+
+  *deadline_us = next_us - lead_us;
+  return TRUE;
+}
+
+static void commit_held_atomic_commit (MetaKmsImplSimple *impl_simple,
+                                       AtomicCrtc        *ac);
+
+static void
+log_deadline_stats (AtomicCrtc *ac)
+{
+  int64_t now_us = g_get_monotonic_time ();
+
+  if (!is_kms_atomic_debug () ||
+      now_us - ac->deadline_stats.window_start_us < G_USEC_PER_SEC)
+    return;
+
+  if (ac->deadline_stats.held || ac->deadline_stats.late ||
+      ac->deadline_stats.cursor)
+    g_message ("KMSDEADLINE crtc %u held=%d late=%d retried=%d cursor=%d",
+               ac->crtc_id, ac->deadline_stats.held, ac->deadline_stats.late,
+               ac->deadline_stats.retried, ac->deadline_stats.cursor);
+
+  memset (&ac->deadline_stats, 0, sizeof (ac->deadline_stats));
+  ac->deadline_stats.window_start_us = now_us;
+}
+
+static gboolean
+atomic_crtc_deadline_reached (int          fd,
+                              GIOCondition condition,
+                              gpointer     user_data)
+{
+  AtomicCommitData *data = user_data;
+  AtomicCrtc *ac = data->ac;
+  uint64_t expirations;
+
+  while (read (fd, &expirations, sizeof (expirations)) == -1 && errno == EINTR)
+    ;
+
+  if (ac->held_commit)
+    commit_held_atomic_commit (data->impl_simple, ac);
+  else
+    send_atomic_cursor_commit (data->impl_simple, ac, TRUE);
+
+  log_deadline_stats (ac);
+
+  return G_SOURCE_CONTINUE;
+}
+
+static gboolean
+arm_atomic_crtc_deadline_at (MetaKmsImplSimple *impl_simple,
+                             AtomicCrtc        *ac,
+                             int64_t            deadline_us)
+{
+  struct itimerspec timer_spec = { 0 };
+
+  if (!ac->deadline_source)
+    {
+      AtomicCommitData *data;
+
+      ac->deadline_fd = timerfd_create (CLOCK_MONOTONIC,
+                                        TFD_NONBLOCK | TFD_CLOEXEC);
+      if (ac->deadline_fd < 0)
+        {
+          ac->deadline_fd = 0;
+          return FALSE;
+        }
+
+      data = g_new0 (AtomicCommitData, 1);
+      data->impl_simple = impl_simple;
+      data->ac = ac;
+      ac->deadline_source = g_unix_fd_source_new (ac->deadline_fd, G_IO_IN);
+      g_source_set_priority (ac->deadline_source, G_PRIORITY_HIGH);
+      g_source_set_callback (ac->deadline_source,
+                             G_SOURCE_FUNC (atomic_crtc_deadline_reached),
+                             data, g_free);
+      g_source_attach (ac->deadline_source,
+                       g_main_context_get_thread_default ());
+    }
+
+  timer_spec.it_value.tv_sec = deadline_us / G_USEC_PER_SEC;
+  timer_spec.it_value.tv_nsec = (deadline_us % G_USEC_PER_SEC) * 1000;
+
+  return timerfd_settime (ac->deadline_fd, TFD_TIMER_ABSTIME,
+                          &timer_spec, NULL) == 0;
+}
+
+/* Has @ac's waiting state sent at its next deadline still to come */
+static gboolean
+arm_atomic_crtc_deadline (MetaKmsImplSimple *impl_simple,
+                          AtomicCrtc        *ac)
+{
+  int64_t deadline_us;
+
+  if (!get_atomic_crtc_deadline (impl_simple, ac, TRUE, &deadline_us))
+    return FALSE;
+
+  return arm_atomic_crtc_deadline_at (impl_simple, ac, deadline_us);
+}
+
+typedef enum
+{
+  HOLD_NOT_HELD,
+  HOLD_HELD,
+  HOLD_REFUSED,
+} HoldResult;
+
+/* Keeps @commit, a page flip on its own, for its CRTC's deadline, if it
+ * comes before it and a test commit accepts it (HOLD_REFUSED, with @ret,
+ * when not) */
+static HoldResult
+hold_atomic_commit (MetaKmsImplSimple   *impl_simple,
+                    AtomicCommit        *commit,
+                    MetaKmsPageFlipData *page_flip_data,
+                    int                 *ret)
+{
+  AtomicCrtc *ac = g_hash_table_lookup (commit->adev->crtcs, commit->crtc);
+  int64_t deadline_us;
+
+  if (!ac || !ac->usable || commit->adev->disabled)
+    return HOLD_NOT_HELD;
+
+  if (!get_atomic_crtc_deadline (impl_simple, ac, FALSE, &deadline_us))
+    return HOLD_NOT_HELD;
+
+  if (deadline_us <= g_get_monotonic_time ())
+    {
+      ac->deadline_stats.late++;
+      return HOLD_NOT_HELD;
+    }
+
+  /* A page flip still waiting (not to happen: the next frame is drawn once
+   * the last one is shown) gives way */
+  discard_held_atomic_commit (ac, NULL);
+
+  *ret = drmModeAtomicCommit (commit->adev->fd, commit->req,
+                              DRM_MODE_ATOMIC_TEST_ONLY, NULL);
+  if (*ret != 0)
+    return HOLD_REFUSED;
+
+  if (!arm_atomic_crtc_deadline_at (impl_simple, ac, deadline_us))
+    return HOLD_NOT_HELD;
+
+  commit->held = TRUE;
+  ac->held_commit = commit;
+  ac->held_page_flip_data = meta_kms_page_flip_data_ref (page_flip_data);
+  ac->held_retries = 0;
+  ac->deadline_stats.held++;
+  atomic_crtc_flip_issued (impl_simple, commit->crtc);
+
+  return HOLD_HELD;
+}
+
+static void
+release_held_atomic_commit (AtomicCrtc *ac)
+{
+  AtomicCommit *commit = g_steal_pointer (&ac->held_commit);
+
+  g_clear_pointer (&ac->held_page_flip_data, meta_kms_page_flip_data_unref);
+  commit->held = FALSE;
+  atomic_commit_free (commit);
+}
+
+/* Drops @ac's page flip waiting for its deadline, reporting it discarded */
+static void
+discard_held_atomic_commit (AtomicCrtc   *ac,
+                            const GError *error)
+{
+  GList *l;
+
+  if (!ac->held_commit)
+    return;
+
+  for (l = ac->held_commit->color_crtcs; l; l = l->next)
+    meta_kms_crtc_color_state_discarded (l->data);
+
+  meta_kms_page_flip_data_discard_in_impl (ac->held_page_flip_data, error);
+  release_held_atomic_commit (ac);
+  ac->flip_issued_us = 0;
+}
+
+/* @ac's deadline: sends its page flip, with the cursor state and gamma
+ * update waiting now */
+static void
+commit_held_atomic_commit (MetaKmsImplSimple *impl_simple,
+                           AtomicCrtc        *ac)
+{
+  AtomicCommit *commit = ac->held_commit;
+  g_autoptr (GError) error = NULL;
+  GList *l;
+  int ret;
+
+  if (ac->dirty)
+    {
+      if (!add_atomic_cursor_properties (ac, commit->req))
+        {
+          g_set_error (&error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                       "Can't set the cursor of CRTC %u atomically",
+                       ac->crtc_id);
+          discard_held_atomic_commit (ac, error);
+          return;
+        }
+      if (!g_list_find (commit->cursor_crtcs, ac))
+        commit->cursor_crtcs = g_list_prepend (commit->cursor_crtcs, ac);
+    }
+
+  if (ac->color_dirty && !g_list_find (commit->color_crtcs, ac->crtc))
+    {
+      if (add_atomic_crtc_color (ac, commit->req, commit->blobs))
+        {
+          commit->color_crtcs = g_list_prepend (commit->color_crtcs, ac->crtc);
+          atomic_commit_add_color_ac (commit, ac);
+        }
+    }
+
+  ret = drmModeAtomicCommit (commit->adev->fd, commit->req,
+                             DRM_MODE_ATOMIC_NONBLOCK |
+                             DRM_MODE_PAGE_FLIP_EVENT,
+                             meta_kms_page_flip_data_ref (ac->held_page_flip_data));
+  if (ret == 0)
+    {
+      commit->adev->refused_flips = 0;
+      for (l = commit->color_crtcs; l; l = l->next)
+        meta_kms_crtc_color_state_committed (l->data);
+      for (l = commit->color_acs; l; l = l->next)
+        atomic_crtc_color_committed (l->data, atomic_commit_get_color_generation (commit, l->data));
+      for (l = commit->cursor_crtcs; l; l = l->next)
+        atomic_crtc_committed (l->data);
+
+      release_held_atomic_commit (ac);
+      atomic_crtc_flip_issued (impl_simple, ac->crtc);
+      return;
+    }
+
+  meta_kms_page_flip_data_unref (ac->held_page_flip_data);
+
+  /* The previous commit isn't done yet: at the next deadline */
+  if (ret == -EBUSY && ac->held_retries++ < HELD_COMMIT_MAX_RETRIES &&
+      arm_atomic_crtc_deadline (impl_simple, ac))
+    {
+      ac->deadline_stats.retried++;
+      return;
+    }
+
+  if (commit->log)
+    g_message ("KMSATOMIC %s FAILED at the deadline (%s):%s",
+               meta_kms_device_get_path (commit->adev->device),
+               g_strerror (-ret), commit->log->str);
+
+  g_set_error (&error, G_IO_ERROR, g_io_error_from_errno (-ret),
+               "Page flip of CRTC %u failed: %s",
+               ac->crtc_id, g_strerror (-ret));
+  discard_held_atomic_commit (ac, error);
 }
 
 /* Sends @commit; FALSE with @error if refused. A non-blocking page flip
@@ -2752,6 +3229,26 @@ send_atomic_commit (MetaKmsImplSimple  *impl_simple,
       drmModeAtomicGetCursor (commit->req) == 0)
     return TRUE;
 
+  /* A page flip on its own waits for the CRTC's deadline, once it's known
+   * to be accepted (see "Deadline commits") */
+  if (page_flip && commit->crtc &&
+      (flags & DRM_MODE_PAGE_FLIP_EVENT) &&
+      (flags & DRM_MODE_ATOMIC_NONBLOCK) &&
+      !(flags & DRM_MODE_PAGE_FLIP_ASYNC))
+    {
+      switch (hold_atomic_commit (impl_simple, commit, page_flip_data, &ret))
+        {
+        case HOLD_HELD:
+          /* Accepted (it was tested), so not refused */
+          commit->adev->refused_flips = 0;
+          return TRUE;
+        case HOLD_REFUSED:
+          goto refused;
+        case HOLD_NOT_HELD:
+          break;
+        }
+    }
+
   ret = drmModeAtomicCommit (commit->adev->fd, commit->req, flags,
                              (flags & DRM_MODE_PAGE_FLIP_EVENT) ?
                              meta_kms_page_flip_data_ref (page_flip_data) :
@@ -2769,9 +3266,30 @@ send_atomic_commit (MetaKmsImplSimple  *impl_simple,
   if (ret != 0 && (flags & DRM_MODE_PAGE_FLIP_EVENT))
     meta_kms_page_flip_data_unref (page_flip_data);
 
+refused:
   if (ret == -EBUSY && page_flip && !commit->blocking)
     {
-      MetaKmsPlaneAssignment *plane_assignment =
+      AtomicCrtc *ac = commit->crtc ?
+        g_hash_table_lookup (commit->adev->crtcs, commit->crtc) : NULL;
+      MetaKmsPlaneAssignment *plane_assignment;
+
+      /* Retried as it is at the CRTC's next deadline, as a held page flip
+       * refused at its own is: a legacy flip carries only the buffer, and
+       * would drop the format, rects and plane color pipeline the commit
+       * sets */
+      if (ac && ac->usable && !commit->adev->disabled && !ac->held_commit &&
+          arm_atomic_crtc_deadline (impl_simple, ac))
+        {
+          commit->held = TRUE;
+          ac->held_commit = commit;
+          ac->held_page_flip_data = meta_kms_page_flip_data_ref (page_flip_data);
+          ac->held_retries = 1;
+          ac->deadline_stats.retried++;
+          atomic_crtc_flip_issued (impl_simple, page_flip->crtc);
+          return TRUE;
+        }
+
+      plane_assignment =
         meta_kms_update_get_primary_plane_assignment (update, page_flip->crtc);
 
       for (l = commit->color_crtcs; l; l = l->next)
@@ -2834,7 +3352,7 @@ send_atomic_commit (MetaKmsImplSimple  *impl_simple,
   for (l = commit->color_crtcs; l; l = l->next)
     meta_kms_crtc_color_state_committed (l->data);
   for (l = commit->color_acs; l; l = l->next)
-    ((AtomicCrtc *) l->data)->color_dirty = FALSE;
+    atomic_crtc_color_committed (l->data, atomic_commit_get_color_generation (commit, l->data));
   for (l = commit->cursor_crtcs; l; l = l->next)
     atomic_crtc_committed (l->data);
 
@@ -2982,6 +3500,7 @@ store_atomic_crtc_color (MetaKmsImplSimple *impl_simple,
       ac->color_size = gamma->size;
     }
   ac->color_dirty = TRUE;
+  ac->color_generation++;
 
   schedule_atomic_cursor_commit (impl_simple, ac);
 }
@@ -3455,6 +3974,24 @@ process_update_atomic (MetaKmsImplSimple *impl_simple,
       commits = g_list_concat (commits, create_atomic_commits (adev, update));
     }
 
+  /* A page flip waiting for its deadline gives way to anything else for
+   * its CRTC (a mode set for the whole device) */
+  for (l = commits; l; l = l->next)
+    {
+      AtomicCommit *commit = l->data;
+      GHashTableIter iter;
+      gpointer value;
+
+      g_hash_table_iter_init (&iter, commit->adev->crtcs);
+      while (g_hash_table_iter_next (&iter, NULL, &value))
+        {
+          AtomicCrtc *ac = value;
+
+          if (!commit->crtc || ac->crtc == commit->crtc)
+            discard_held_atomic_commit (ac, NULL);
+        }
+    }
+
   for (l = commits; l; l = l->next)
     {
       AtomicCommit *commit = l->data;
@@ -3489,7 +4026,7 @@ process_update_atomic (MetaKmsImplSimple *impl_simple,
                                   g_list_copy (commit->page_flips));
     }
 
-  g_list_free_full (commits, (GDestroyNotify) atomic_commit_free);
+  g_list_free_full (commits, atomic_commit_free_unless_held);
 
   /* Page flips refused on and on: legacy mode setting from now on */
   if (disable_adev && disable_adev->disable_ret)
@@ -3712,7 +4249,21 @@ static void
 meta_kms_impl_simple_discard_pending_page_flips (MetaKmsImpl *impl)
 {
   MetaKmsImplSimple *impl_simple = META_KMS_IMPL_SIMPLE (impl);
+  GHashTableIter iter;
+  gpointer value;
   GList *l;
+
+  g_hash_table_iter_init (&iter, impl_simple->atomic_devices);
+  while (g_hash_table_iter_next (&iter, NULL, &value))
+    {
+      AtomicDevice *adev = value;
+      GHashTableIter crtc_iter;
+      gpointer ac;
+
+      g_hash_table_iter_init (&crtc_iter, adev->crtcs);
+      while (g_hash_table_iter_next (&crtc_iter, NULL, &ac))
+        discard_held_atomic_commit (ac, NULL);
+    }
 
   if (!impl_simple->pending_page_flip_retries)
     return;
