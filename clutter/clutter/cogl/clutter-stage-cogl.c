@@ -68,11 +68,28 @@ typedef struct _ClutterStageViewCoglPrivate
   int64_t next_presentation_time;
   /* The refresh the frame on its way was timed for, -1 if not known */
   int64_t pending_presentation_time;
+  /* When update_time was decided, and the render time it allowed (-1 when
+   * not timed by the view's render times) */
+  int64_t update_timed_at;
+  int64_t update_render_budget_us;
+
+  /* An extra margin while frames drawn in the time their render times
+   * allow aren't ready for their refresh */
+  int64_t late_margin_us;
+  int on_time_frames;
 
   /* How long its frames take, from the start of their redraw until the
    * GPU finished them (see measure_frame_start()) */
   struct {
-    int64_t start_us;             /* the redraw started (CPU clock) */
+    int64_t next_start_us;        /* the frame being drawn was due */
+    int64_t next_deadline_us;     /* and its refresh, if timed by render times */
+    int64_t next_budget_us;       /* and the time it was to have for it */
+    int64_t next_max_budget_us;   /* the time it had, started as early as can be */
+    int64_t start_us;             /* the frame measured was due (CPU clock) */
+    int64_t deadline_us;          /* its refresh, or -1 */
+    int64_t budget_us;            /* the time it was to have, from its start */
+    int64_t max_budget_us;
+    int64_t swapped_us;           /* its swap was done (the page flip queued) */
     int64_t gpu_to_cpu_us;        /* CPU minus GPU clock, at the query */
     CoglTimestampQuery *done;     /* the GPU finished the frame */
   } frame_timing;
@@ -87,6 +104,7 @@ typedef struct _ClutterStageViewCoglPrivate
     int unmeasured;
     int64_t sum_us;
     int64_t max_us;
+    int late;
   } frame_timing_stats;
 } ClutterStageViewCoglPrivate;
 
@@ -124,6 +142,20 @@ clutter_stage_cogl_unrealize (ClutterStageWindow *stage_window)
  * with the same refresh rate and phase) */
 #define VIEW_DUE_SLACK_US 1000
 
+/* Time a frame needs after its render time to be shown at the refresh it's
+ * drawn for (the page flip must be committed and latched before it), and
+ * the variation of render times the estimate doesn't show */
+#define RENDER_TIME_MARGIN_US 1500
+
+/* A frame ready later than this before its refresh missed it */
+#define LATCH_TIME_US 500
+
+/* The extra margin a frame ready too late adds, and how it decreases again
+ * with frames ready in time (by this much every this many seconds) */
+#define LATE_MARGIN_STEP_US 1000
+#define LATE_MARGIN_DECAY_US 250
+#define LATE_MARGIN_DECAY_SECONDS 2
+
 static ClutterStageViewCoglPrivate *
 view_timing (ClutterStageView *view)
 {
@@ -136,13 +168,16 @@ view_timing (ClutterStageView *view)
 /* When to start drawing a frame for a monitor refreshing at @refresh_rate
  * that last showed a frame at @last_presentation_time, for it to be shown
  * at the monitor's next refresh (returned in @next_presentation_time_out;
- * -1 if unknown) */
+ * -1 if unknown). A frame starts as late as @render_budget_us, the time its
+ * monitor's frames need to be drawn and shown, allows; if that isn't known
+ * (-1), as early as @sync_delay allows. */
 static int64_t
 compute_update_time (float     refresh_rate,
                      int64_t   last_presentation_time,
                      int64_t   last_update_time,
                      gboolean  vrr_active,
                      int       sync_delay,
+                     int64_t   render_budget_us,
                      int64_t   now,
                      int64_t  *next_presentation_time_out)
 {
@@ -185,6 +220,10 @@ compute_update_time (float     refresh_rate,
       return now;
     }
 
+  if (render_budget_us >= 0)
+    max_render_time_allowed = MIN (max_render_time_allowed,
+                                   MAX (render_budget_us, 1));
+
   if (min_render_time_allowed > max_render_time_allowed)
     min_render_time_allowed = max_render_time_allowed;
 
@@ -218,6 +257,26 @@ compute_update_time (float     refresh_rate,
   return update_time;
 }
 
+static int64_t view_get_render_time_estimate (ClutterStageViewCoglPrivate *view_priv);
+
+/* How long before its refresh a view's frame is to be started: its render
+ * time and a margin; -1 while its render times aren't known */
+static int64_t
+view_get_render_budget (ClutterStageView *view)
+{
+  ClutterStageViewCoglPrivate *view_priv = view_timing (view);
+  int64_t estimate;
+
+  if (!view_priv)
+    return -1;
+
+  estimate = view_get_render_time_estimate (view_priv);
+  if (estimate < 0)
+    return -1;
+
+  return estimate + RENDER_TIME_MARGIN_US + view_priv->late_margin_us;
+}
+
 /* Gives a view the time of its next frame, on its own monitor's refresh
  * cycle, unless it has one */
 static void
@@ -232,6 +291,9 @@ view_schedule_update (ClutterStageCogl *stage_cogl,
 
   /* A view that tears shows its frames as soon as they're drawn: no
    * rhythm to wait for */
+  view_priv->update_timed_at = now;
+  view_priv->update_render_budget_us = -1;
+
   if (clutter_stage_view_is_tearing (view))
     {
       view_priv->update_time = now;
@@ -239,12 +301,16 @@ view_schedule_update (ClutterStageCogl *stage_cogl,
       return;
     }
 
+  if (!clutter_stage_view_is_vrr_active (view))
+    view_priv->update_render_budget_us = view_get_render_budget (view);
+
   view_priv->update_time =
     compute_update_time (view_priv->refresh_rate,
                          view_priv->last_presentation_time,
                          view_priv->last_update_time,
                          clutter_stage_view_is_vrr_active (view),
                          stage_cogl->last_sync_delay,
+                         view_priv->update_render_budget_us,
                          now,
                          &view_priv->next_presentation_time);
 }
@@ -292,6 +358,7 @@ clutter_stage_view_get_next_presentation_time (ClutterStageView *view,
                                      view_priv->last_update_time,
                                      clutter_stage_view_is_vrr_active (view),
                                      0,
+                                     view_get_render_budget (view),
                                      g_get_monotonic_time (),
                                      &next_presentation_time);
   if (clutter_stage_view_is_vrr_active (view))
@@ -358,6 +425,7 @@ _clutter_stage_cogl_view_presented (ClutterStageCogl *stage_cogl,
 
           view_priv->last_presentation_time =
             now + (presentation_time_cogl - current_time_cogl) / 1000;
+
         }
 
       view_priv->refresh_rate = frame_info->refresh_rate;
@@ -487,6 +555,7 @@ ensure_stage_update_time (ClutterStageCogl *stage_cogl,
                          stage_cogl->last_update_time,
                          fastest && clutter_stage_view_is_vrr_active (fastest),
                          stage_cogl->last_sync_delay,
+                         fastest ? view_get_render_budget (fastest) : -1,
                          now,
                          &stage_cogl->next_presentation_time);
 }
@@ -885,26 +954,27 @@ log_frame_timing (ClutterStageView            *view,
                   int64_t                      now_us)
 {
   g_autofree char *name = NULL;
-  int64_t estimate = -1;
-  int i;
+  int64_t estimate;
 
   if (now_us - view_priv->frame_timing_stats.window_start_us < G_USEC_PER_SEC)
     return;
 
-  for (i = 0; i < view_priv->n_render_times; i++)
-    estimate = MAX (estimate, view_priv->render_times_us[i]);
+  estimate = view_get_render_time_estimate (view_priv);
 
   g_object_get (view, "name", &name, NULL);
   if (view_priv->frame_timing_stats.frames > 0)
     g_message ("FRAMETIME %s frames=%d unmeasured=%d avg=%.2fms max=%.2fms "
-               "estimate=%.2fms", name ? name : "?",
+               "estimate=%.2fms late=%d late_margin=%.2fms",
+               name ? name : "?",
                view_priv->frame_timing_stats.frames,
                view_priv->frame_timing_stats.unmeasured,
                view_priv->frame_timing_stats.sum_us / 1000.0 /
                MAX (1, view_priv->frame_timing_stats.frames -
                        view_priv->frame_timing_stats.unmeasured),
                view_priv->frame_timing_stats.max_us / 1000.0,
-               estimate / 1000.0);
+               estimate / 1000.0,
+               view_priv->frame_timing_stats.late,
+               view_priv->late_margin_us / 1000.0);
 
   memset (&view_priv->frame_timing_stats, 0,
           sizeof (view_priv->frame_timing_stats));
@@ -918,8 +988,56 @@ log_frame_timing (ClutterStageView            *view,
  * back a frame later, when the GPU has long passed it (never waiting for
  * it).
  */
-/* When the current stage redraw started, 0 outside of one */
-static int64_t stage_redraw_start_us;
+
+/* A frame started as late as the view's render times allow was ready for
+ * the refresh it was drawn for, or not: then the view's frames start
+ * earlier, until they're ready in time for a while. Only frames late start
+ * made miss tell: one whose damage came later than its budget asks for is
+ * drawn at once, for the next refresh at least half a refresh away; one
+ * taking longer than even the earliest start leaves would have missed
+ * anyway. (A frame ready in time can still be shown late, when the page
+ * flip waits for a client's buffer: starting earlier wouldn't change that.) */
+static void
+view_judge_frame (ClutterStageViewCoglPrivate *view_priv,
+                  int64_t                      start_us,
+                  int64_t                      ready_us,
+                  int64_t                      deadline_us,
+                  int64_t                      budget_us,
+                  int64_t                      max_budget_us)
+{
+  int64_t refresh_interval;
+
+  if (deadline_us <= 0 || budget_us < 0 || view_priv->refresh_rate <= 0.0)
+    return;
+
+  if (deadline_us - start_us < budget_us - VIEW_DUE_SLACK_US)
+    return;
+
+  if (ready_us - start_us > max_budget_us - LATCH_TIME_US)
+    return;
+
+  refresh_interval =
+    (int64_t) (0.5 + G_USEC_PER_SEC / view_priv->refresh_rate);
+
+  if (ready_us > deadline_us - LATCH_TIME_US)
+    {
+      view_priv->late_margin_us = MIN (view_priv->late_margin_us +
+                                       LATE_MARGIN_STEP_US,
+                                       refresh_interval);
+      view_priv->on_time_frames = 0;
+      view_priv->frame_timing_stats.late++;
+      return;
+    }
+
+  if (view_priv->late_margin_us > 0 &&
+      ++view_priv->on_time_frames >=
+      LATE_MARGIN_DECAY_SECONDS * view_priv->refresh_rate)
+    {
+      view_priv->late_margin_us = MAX (view_priv->late_margin_us -
+                                       LATE_MARGIN_DECAY_US, 0);
+      view_priv->on_time_frames = 0;
+    }
+}
 
 static void
 measure_frame_start (ClutterStageView *view)
@@ -930,9 +1048,6 @@ measure_frame_start (ClutterStageView *view)
   CoglFramebuffer *onscreen = clutter_stage_view_get_onscreen (view);
   CoglContext *ctx = cogl_framebuffer_get_context (onscreen);
   int64_t now_us = g_get_monotonic_time ();
-  /* From the start of the stage update: views drawn in the same update
-   * wait for each other */
-  int64_t start_us = stage_redraw_start_us > 0 ? stage_redraw_start_us : now_us;
 
   if (view_priv->frame_timing.done)
     {
@@ -943,7 +1058,17 @@ measure_frame_start (ClutterStageView *view)
             cogl_context_timestamp_query_get_time_ns (ctx,
                                                       view_priv->frame_timing.done) /
             1000 + view_priv->frame_timing.gpu_to_cpu_us;
-          int64_t render_time_us = done_us - view_priv->frame_timing.start_us;
+          /* Ready once the GPU finished it and its page flip was queued
+           * (after a copy to another GPU's buffer, for one) */
+          int64_t ready_us = MAX (done_us, view_priv->frame_timing.swapped_us);
+          int64_t render_time_us = ready_us - view_priv->frame_timing.start_us;
+
+          view_judge_frame (view_priv,
+                            view_priv->frame_timing.start_us,
+                            ready_us,
+                            view_priv->frame_timing.deadline_us,
+                            view_priv->frame_timing.budget_us,
+                            view_priv->frame_timing.max_budget_us);
 
           if (render_time_us > 0 && render_time_us < G_USEC_PER_SEC)
             {
@@ -968,7 +1093,6 @@ measure_frame_start (ClutterStageView *view)
       view_priv->frame_timing.done = NULL;
     }
 
-  view_priv->frame_timing.start_us = start_us;
   view_priv->frame_timing_stats.frames++;
 
   if (is_frame_timing_debug ())
@@ -988,10 +1112,32 @@ measure_frame_submitted (ClutterStageView *view)
   if (!cogl_has_feature (ctx, COGL_FEATURE_ID_TIMESTAMP_QUERY))
     return;
 
+  view_priv->frame_timing.start_us = view_priv->frame_timing.next_start_us;
+  view_priv->frame_timing.deadline_us =
+    view_priv->frame_timing.next_deadline_us;
+  view_priv->frame_timing.budget_us = view_priv->frame_timing.next_budget_us;
+  view_priv->frame_timing.max_budget_us =
+    view_priv->frame_timing.next_max_budget_us;
+  view_priv->frame_timing.swapped_us = 0;
   view_priv->frame_timing.done =
     cogl_framebuffer_create_timestamp_query (clutter_stage_view_get_framebuffer (view));
   gpu_now_us = cogl_context_get_gpu_time_ns (ctx) / 1000;
   view_priv->frame_timing.gpu_to_cpu_us = g_get_monotonic_time () - gpu_now_us;
+}
+
+static int64_t
+view_get_render_time_estimate (ClutterStageViewCoglPrivate *view_priv)
+{
+  int64_t estimate = -1;
+  int i;
+
+  if (view_priv->n_render_times < RENDER_TIME_SAMPLES / 2)
+    return -1;
+
+  for (i = 0; i < view_priv->n_render_times; i++)
+    estimate = MAX (estimate, view_priv->render_times_us[i]);
+
+  return estimate;
 }
 
 /**
@@ -1004,18 +1150,8 @@ measure_frame_submitted (ClutterStageView *view)
 int64_t
 clutter_stage_view_cogl_get_render_time_estimate (ClutterStageViewCogl *view_cogl)
 {
-  ClutterStageViewCoglPrivate *view_priv =
-    clutter_stage_view_cogl_get_instance_private (view_cogl);
-  int64_t estimate = -1;
-  int i;
-
-  if (view_priv->n_render_times < RENDER_TIME_SAMPLES / 2)
-    return -1;
-
-  for (i = 0; i < view_priv->n_render_times; i++)
-    estimate = MAX (estimate, view_priv->render_times_us[i]);
-
-  return estimate;
+  return view_get_render_time_estimate (
+    clutter_stage_view_cogl_get_instance_private (view_cogl));
 }
 
 static gboolean
@@ -1305,8 +1441,6 @@ clutter_stage_cogl_redraw (ClutterStageWindow *stage_window)
 
   COGL_TRACE_BEGIN (ClutterStageCoglRedraw, "Paint (Cogl Redraw)");
 
-  stage_redraw_start_us = now;
-
   for (l = _clutter_stage_window_get_views (stage_window); l; l = l->next)
     {
       ClutterStageView *view = l->data;
@@ -1330,6 +1464,24 @@ clutter_stage_cogl_redraw (ClutterStageWindow *stage_window)
 
       if (view_priv)
         {
+          /* The frame is due at its update time, or when that was decided
+           * if later (its damage came after it) */
+          view_priv->frame_timing.next_start_us =
+            view_priv->update_time != -1 ?
+            CLAMP (view_priv->update_time, view_priv->update_timed_at, now) :
+            now;
+          view_priv->frame_timing.next_deadline_us =
+            view_priv->update_time != -1 &&
+            view_priv->update_render_budget_us >= 0 ?
+            view_priv->next_presentation_time : -1;
+          view_priv->frame_timing.next_budget_us =
+            view_priv->frame_timing.next_deadline_us > 0 ?
+            view_priv->next_presentation_time - view_priv->update_time : -1;
+          view_priv->frame_timing.next_max_budget_us =
+            view_priv->refresh_rate > 0.0 ?
+            (int64_t) (0.5 + G_USEC_PER_SEC / view_priv->refresh_rate) -
+            1000 * MAX (stage_cogl->last_sync_delay, 0) : 0;
+
           view_priv->last_update_time =
             view_priv->update_time != -1 && view_priv->update_time <= now ?
             view_priv->update_time : now;
@@ -1344,6 +1496,10 @@ clutter_stage_cogl_redraw (ClutterStageWindow *stage_window)
         clutter_stage_cogl_scanout_view (stage_cogl, view, scanout);
       else
         clutter_stage_cogl_redraw_view (stage_window, view);
+
+      if (view_priv && view_priv->frame_timing.done &&
+          view_priv->frame_timing.swapped_us == 0)
+        view_priv->frame_timing.swapped_us = g_get_monotonic_time ();
     }
 
   if (any_due)
@@ -1354,7 +1510,6 @@ clutter_stage_cogl_redraw (ClutterStageWindow *stage_window)
   if (any_due)
     stage_cogl->frame_count++;
 
-  stage_redraw_start_us = 0;
 
   COGL_TRACE_END (ClutterStageCoglRedraw);
 }
@@ -1450,6 +1605,9 @@ clutter_stage_view_cogl_init (ClutterStageViewCogl *view_cogl)
   view_priv->update_time = -1;
   view_priv->next_presentation_time = -1;
   view_priv->pending_presentation_time = -1;
+  view_priv->update_render_budget_us = -1;
+  view_priv->frame_timing.next_deadline_us = -1;
+  view_priv->frame_timing.next_budget_us = -1;
 }
 
 static void
