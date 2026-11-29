@@ -2558,6 +2558,47 @@ meta_renderer_native_get_onscreen_drm_format (void)
   return GBM_FORMAT_XRGB8888;
 }
 
+/**
+ * meta_renderer_native_get_crtc_onscreen_drm_format:
+ *
+ * Returns: the format of the framebuffers composited for @crtc's view
+ *   (deeper than meta_renderer_native_get_onscreen_drm_format() for a view
+ *   in the BT.2100 color mode, say), or that one if @crtc has no view
+ *   drawn by its GPU yet
+ */
+uint32_t
+meta_renderer_native_get_crtc_onscreen_drm_format (MetaRendererNative *renderer_native,
+                                                   MetaCrtc           *crtc)
+{
+  GList *l;
+
+  for (l = meta_renderer_get_views (META_RENDERER (renderer_native)); l; l = l->next)
+    {
+      ClutterStageView *stage_view = l->data;
+      CoglFramebuffer *framebuffer =
+        clutter_stage_view_get_onscreen (stage_view);
+      CoglOnscreenEGL *onscreen_egl;
+      MetaOnscreenNative *onscreen_native;
+      MetaDrmBuffer *fb;
+
+      if (!cogl_is_onscreen (framebuffer))
+        continue;
+
+      onscreen_egl = COGL_ONSCREEN (framebuffer)->winsys;
+      onscreen_native = onscreen_egl ? onscreen_egl->platform : NULL;
+      if (!onscreen_native || onscreen_native->crtc != crtc)
+        continue;
+
+      fb = onscreen_native->gbm.current_fb ? onscreen_native->gbm.current_fb
+                                           : onscreen_native->gbm.next_fb;
+      if (fb && META_IS_DRM_BUFFER_GBM (fb))
+        return gbm_bo_get_format (
+          meta_drm_buffer_gbm_get_bo (META_DRM_BUFFER_GBM (fb)));
+    }
+
+  return meta_renderer_native_get_onscreen_drm_format ();
+}
+
 MetaCrtc *
 meta_onscreen_native_get_crtc (CoglOnscreen *onscreen)
 {
