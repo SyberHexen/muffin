@@ -43,4 +43,9 @@ meta_drm_buffer_new_from_dumb (uint32_t dumb_fb_id);
 
 uint32_t meta_drm_buffer_get_fb_id (MetaDrmBuffer *buffer);
 
+void meta_drm_buffer_set_pq (MetaDrmBuffer *buffer,
+                             gboolean       pq);
+
+gboolean meta_drm_buffer_is_pq (MetaDrmBuffer *buffer);
+
 #endif /* META_DRM_BUFFER_H */

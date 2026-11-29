@@ -44,6 +44,7 @@ struct _MetaKmsDevice
   char *path;
   gboolean has_slow_cursor_updates;
   gboolean has_atomic_cursor;
+  gboolean uses_atomic_mode_setting;
 
   GList *crtcs;
   GList *connectors;
@@ -324,6 +325,22 @@ meta_kms_device_set_has_atomic_cursor_in_impl (MetaKmsDevice *device,
                                                gboolean       has_atomic_cursor)
 {
   device->has_atomic_cursor = has_atomic_cursor;
+}
+
+/* Whether updates go out as atomic commits (see "Atomic KMS" in
+ * meta-kms-impl-simple.c), which can set a plane's color pipeline for each
+ * buffer it shows */
+gboolean
+meta_kms_device_uses_atomic_mode_setting (MetaKmsDevice *device)
+{
+  return device->uses_atomic_mode_setting;
+}
+
+void
+meta_kms_device_set_uses_atomic_mode_setting_in_impl (MetaKmsDevice *device,
+                                                      gboolean       uses)
+{
+  device->uses_atomic_mode_setting = uses;
 }
 
 static char *
