@@ -831,6 +831,30 @@ mode_set_fallback_feedback_idle (gpointer user_data)
   return G_SOURCE_REMOVE;
 }
 
+/* Tells the page flip's listener the frame is shown, from an idle callback:
+ * for a flip that went out as a mode set, which sends no flip event */
+static void
+queue_mode_set_fallback_feedback (MetaKmsImplSimple   *impl_simple,
+                                  MetaKmsPageFlipData *page_flip_data)
+{
+  MetaKms *kms = meta_kms_impl_get_kms (META_KMS_IMPL (impl_simple));
+
+  if (!impl_simple->mode_set_fallback_feedback_source)
+    {
+      GSource *source;
+
+      source = meta_kms_add_source_in_impl (kms,
+                                            mode_set_fallback_feedback_idle,
+                                            impl_simple,
+                                            NULL);
+      impl_simple->mode_set_fallback_feedback_source = source;
+    }
+
+  impl_simple->mode_set_fallback_page_flip_datas =
+    g_list_prepend (impl_simple->mode_set_fallback_page_flip_datas,
+                    meta_kms_page_flip_data_ref (page_flip_data));
+}
+
 static gboolean
 mode_set_fallback (MetaKmsImplSimple       *impl_simple,
                    MetaKmsUpdate           *update,
@@ -839,7 +863,6 @@ mode_set_fallback (MetaKmsImplSimple       *impl_simple,
                    MetaKmsPageFlipData     *page_flip_data,
                    GError                 **error)
 {
-  MetaKms *kms = meta_kms_impl_get_kms (META_KMS_IMPL (impl_simple));
   MetaKmsCrtc *crtc = page_flip->crtc;
   MetaKmsDevice *device = meta_kms_crtc_get_device (crtc);
   MetaKmsImplDevice *impl_device = meta_kms_device_get_impl_device (device);
@@ -883,20 +906,7 @@ mode_set_fallback (MetaKmsImplSimple       *impl_simple,
       return FALSE;
     }
 
-  if (!impl_simple->mode_set_fallback_feedback_source)
-    {
-      GSource *source;
-
-      source = meta_kms_add_source_in_impl (kms,
-                                            mode_set_fallback_feedback_idle,
-                                            impl_simple,
-                                            NULL);
-      impl_simple->mode_set_fallback_feedback_source = source;
-    }
-
-  impl_simple->mode_set_fallback_page_flip_datas =
-    g_list_prepend (impl_simple->mode_set_fallback_page_flip_datas,
-                    meta_kms_page_flip_data_ref (page_flip_data));
+  queue_mode_set_fallback_feedback (impl_simple, page_flip_data);
 
   return TRUE;
 }
@@ -1195,6 +1205,12 @@ typedef struct _AtomicCrtc
    * then; 0 if none */
   int64_t flip_issued_us;
   guint source_id;
+
+  /* A gamma update waiting to go with the next page flip, or a commit of
+   * its own (see store_atomic_crtc_color()) */
+  gboolean color_dirty;
+  int color_size;
+  uint16_t *color_ramp;         /* red, green, blue */
 } AtomicCrtc;
 
 struct _AtomicDevice
@@ -1202,7 +1218,14 @@ struct _AtomicDevice
   MetaKmsDevice *device;
   int fd;
   gboolean disabled;
+  /* Page flips refused in a row: past a few, the device falls back to
+   * legacy mode setting rather than leaving its CRTCs frozen */
+  int refused_flips;
+  /* The error to disable the device with once the update being sent is
+   * done with (its commits are still in use), 0 for none */
+  int disable_ret;
   GHashTable *crtcs;            /* MetaKmsCrtc -> AtomicCrtc */
+  GHashTable *prop_ids;         /* "object id:name" -> property id */
 };
 
 static void
@@ -1213,6 +1236,7 @@ atomic_crtc_free (gpointer data)
   g_clear_handle_id (&ac->source_id, g_source_remove);
   if (ac->fb_id && ac->fb_id != ac->committed_fb_id)
     drmModeRmFB (ac->adev->fd, ac->fb_id);
+  g_free (ac->color_ramp);
   g_free (ac);
 }
 
@@ -1223,8 +1247,12 @@ atomic_device_free (gpointer data)
 
   if (adev->crtcs)
     g_hash_table_destroy (adev->crtcs);
+  if (adev->prop_ids)
+    g_hash_table_destroy (adev->prop_ids);
   g_free (adev);
 }
+
+#define MAX_REFUSED_FLIPS 3
 
 static void
 atomic_device_disable (AtomicDevice *adev,
@@ -1234,11 +1262,22 @@ atomic_device_disable (AtomicDevice *adev,
   if (adev->disabled)
     return;
 
-  g_warning ("Atomic cursor updates disabled: %s failed: %s",
+  g_warning ("Atomic mode setting disabled: %s failed: %s",
              what, g_strerror (-ret));
   adev->disabled = TRUE;
   /* The cursor renderer then falls back to a software cursor */
   meta_kms_device_set_has_atomic_cursor_in_impl (adev->device, FALSE);
+}
+
+static gboolean
+is_kms_legacy (void)
+{
+  static int legacy = -1;
+
+  if (legacy < 0)
+    legacy = g_strcmp0 (g_getenv ("MUFFIN_DEBUG_KMS_LEGACY"), "1") == 0;
+
+  return legacy;
 }
 
 static AtomicDevice *
@@ -1255,23 +1294,24 @@ get_atomic_device (MetaKmsImplSimple *impl_simple,
   adev = g_new0 (AtomicDevice, 1);
   adev->device = device;
   adev->fd = fd;
-  /* Also on devices with plane color pipelines: a legacy cursor ioctl is a
-   * commit allowed to change modes, and amdgpu (display engines before
-   * DCN 3.2) rebuilds the planes of such a commit without the color
-   * pipeline it doesn't carry, so the cursor coming back onto an output
-   * would leave its view unconverted (see
-   * meta_kms_crtc_reprogram_bt2100_in_plane()). Atomic commits without
-   * ALLOW_MODESET leave the planes alone. */
+  /* Every device with atomic support goes atomic (see "Atomic KMS" below),
+   * the cursor too. With MUFFIN_DEBUG_KMS_LEGACY=1, only devices with slow
+   * cursor updates or plane color pipelines get atomic cursor updates: a
+   * legacy cursor ioctl is a commit allowed to change modes, and amdgpu
+   * (display engines before DCN 3.2) rebuilds the planes of such a commit
+   * without the color pipeline it doesn't carry. */
   adev->disabled =
     g_strcmp0 (g_getenv ("MUFFIN_DEBUG_ATOMIC_CURSOR"), "0") == 0 ||
-    (!meta_kms_device_has_slow_cursor_updates (device) &&
+    (is_kms_legacy () &&
+     !meta_kms_device_has_slow_cursor_updates (device) &&
      !meta_kms_impl_device_has_plane_color_pipelines (
         meta_kms_device_get_impl_device (device))) ||
     drmSetClientCap (fd, DRM_CLIENT_CAP_ATOMIC, 1) != 0;
   if (!adev->disabled)
     {
       adev->crtcs = g_hash_table_new_full (NULL, NULL, NULL, atomic_crtc_free);
-      g_message ("Using atomic cursor updates on %s",
+      g_message (is_kms_legacy () ? "Using atomic cursor updates on %s" :
+                                    "Using atomic mode setting on %s",
                  meta_kms_device_get_path (device));
       meta_kms_device_set_has_atomic_cursor_in_impl (device, TRUE);
     }
@@ -1483,17 +1523,43 @@ typedef struct
   AtomicCrtc *ac;
 } AtomicCommitData;
 
+/* Adds the waiting gamma update of @ac (see store_atomic_crtc_color()) */
+static gboolean
+add_atomic_crtc_color (AtomicCrtc       *ac,
+                       drmModeAtomicReq *req,
+                       GArray           *blobs)
+{
+  g_autoptr (GError) error = NULL;
+  int size = ac->color_size;
+  const uint16_t *ramp = ac->color_ramp;
+
+  if (!meta_kms_crtc_add_color_state (ac->crtc, ac->adev->fd, req, blobs,
+                                      size,
+                                      ramp,
+                                      ramp ? ramp + size : NULL,
+                                      ramp ? ramp + 2 * size : NULL,
+                                      &error))
+    {
+      g_warning ("%s", error->message);
+      return FALSE;
+    }
+
+  return TRUE;
+}
+
 static gboolean
 atomic_cursor_commit_timeout (gpointer user_data)
 {
   AtomicCommitData *data = user_data;
   AtomicCrtc *ac = data->ac;
   drmModeAtomicReq *req;
+  GArray *color_blobs;
+  gboolean color_added;
   int64_t frame_us;
   int ret;
 
   ac->source_id = 0;
-  if (!ac->dirty || ac->adev->disabled)
+  if ((!ac->dirty && !ac->color_dirty) || ac->adev->disabled)
     return G_SOURCE_REMOVE;
 
   /* A page flip in flight, or waiting to be retried, would be refused
@@ -1511,19 +1577,44 @@ atomic_cursor_commit_timeout (gpointer user_data)
     }
 
   req = drmModeAtomicAlloc ();
-  if (!add_atomic_cursor_properties (ac, req))
+  if (ac->dirty && !add_atomic_cursor_properties (ac, req))
     {
       drmModeAtomicFree (req);
       atomic_device_disable (ac->adev, "drmModeAtomicAddProperty", -ENOMEM);
       return G_SOURCE_REMOVE;
     }
+
+  color_blobs = g_array_new (FALSE, FALSE, sizeof (uint32_t));
+  if (ac->color_dirty && !add_atomic_crtc_color (ac, req, color_blobs))
+    {
+      g_warning ("Dropping CRTC %u's color update", ac->crtc_id);
+      ac->color_dirty = FALSE;
+    }
+  color_added = ac->color_dirty;
+
   ret = drmModeAtomicCommit (ac->adev->fd, req, DRM_MODE_ATOMIC_NONBLOCK,
                              NULL);
   drmModeAtomicFree (req);
+  meta_kms_crtc_destroy_blobs (ac->adev->fd, color_blobs);
+  g_array_free (color_blobs, TRUE);
+
+  if (color_added)
+    {
+      if (ret == 0)
+        {
+          meta_kms_crtc_color_state_committed (ac->crtc);
+          ac->color_dirty = FALSE;
+        }
+      else
+        {
+          meta_kms_crtc_color_state_discarded (ac->crtc);
+        }
+    }
 
   if (ret == 0)
     {
-      atomic_crtc_committed (ac);
+      if (ac->dirty)
+        atomic_crtc_committed (ac);
     }
   else if (ret == -EBUSY)
     {
@@ -1540,6 +1631,7 @@ atomic_cursor_commit_timeout (gpointer user_data)
       g_warning_once ("Atomic cursor commit on CRTC %u refused: %s",
                       ac->crtc_id, g_strerror (-ret));
       ac->dirty = FALSE;
+      ac->color_dirty = FALSE;
     }
   else if (ret != -EACCES && ret != -EPERM)
     {
@@ -1686,7 +1778,7 @@ atomic_crtc_flipped (MetaKmsImplSimple *impl_simple,
 
   ac->last_flip_us = g_get_monotonic_time ();
   ac->flip_issued_us = 0;
-  if (ac->dirty)
+  if (ac->dirty || ac->color_dirty)
     schedule_atomic_cursor_commit (impl_simple, ac);
 }
 
@@ -1903,6 +1995,1087 @@ mode_set_color_properties (MetaKmsUpdate     *update,
   return found;
 }
 
+/*
+ * Atomic KMS.
+ *
+ * On devices with atomic support, an update goes out as atomic commits,
+ * as other compositors do it, instead of the legacy calls above: the mode,
+ * the connectors, the planes, the cursor, the color state (gamma, the CRTC
+ * and plane color pipelines) and the properties of each CRTC change
+ * together, in one commit. Legacy calls are commits allowed to change
+ * modes, which amdgpu (before DCN 3.2) answers by rebuilding the planes,
+ * and mixing them with atomic state (a plane color pipeline) loses that
+ * state. MUFFIN_DEBUG_KMS_LEGACY=1 uses the legacy calls.
+ *
+ * - An update with mode sets or connector properties is one commit per
+ *   device, allowed to change modes and blocking; its page flips are
+ *   reported from an idle callback, as after a legacy mode set.
+ * - Otherwise each CRTC is a commit of its own, as a page flip event goes
+ *   to every CRTC of a commit with the same data: with the CRTC's page flip
+ *   (and its cursor state, if waiting) and anything else for it. A commit
+ *   with only a new framebuffer is non-blocking; one with color state or
+ *   properties blocks, so it doesn't fail on a flip in flight.
+ * - An update with only the cursor goes out as before (see
+ *   schedule_atomic_cursor_commit()).
+ */
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC (MetaKmsPageFlipData,
+                               meta_kms_page_flip_data_unref)
+
+typedef struct _AtomicCommit
+{
+  AtomicDevice *adev;
+  MetaKmsCrtc *crtc;            /* NULL: the whole device */
+  drmModeAtomicReq *req;
+  GArray *blobs;
+  GList *color_crtcs;           /* CRTCs with color state added */
+  GList *cursor_crtcs;          /* AtomicCrtc with cursor state added */
+  GList *color_acs;             /* AtomicCrtc with a waiting gamma added */
+  MetaKmsPageFlip *page_flip;   /* of a commit for one CRTC */
+  GList *page_flips;            /* all in the commit */
+  gboolean allow_modeset;
+  gboolean blocking;
+  GString *log;                 /* MUFFIN_DEBUG_KMS_ATOMIC=1 */
+} AtomicCommit;
+
+static gboolean
+is_kms_atomic_debug (void)
+{
+  static int debug = -1;
+
+  if (debug < 0)
+    debug = g_strcmp0 (g_getenv ("MUFFIN_DEBUG_KMS_ATOMIC"), "1") == 0;
+
+  return debug;
+}
+
+#define ATOMIC_LOG(commit, ...) \
+  G_STMT_START { \
+    if ((commit)->log) \
+      g_string_append_printf ((commit)->log, __VA_ARGS__); \
+  } G_STMT_END
+
+static AtomicCommit *
+atomic_commit_new (AtomicDevice *adev,
+                   MetaKmsCrtc  *crtc)
+{
+  AtomicCommit *commit = g_new0 (AtomicCommit, 1);
+
+  commit->adev = adev;
+  commit->crtc = crtc;
+  commit->req = drmModeAtomicAlloc ();
+  commit->blobs = g_array_new (FALSE, FALSE, sizeof (uint32_t));
+  if (is_kms_atomic_debug ())
+    commit->log = g_string_new (NULL);
+
+  return commit;
+}
+
+static void
+atomic_commit_free (AtomicCommit *commit)
+{
+  drmModeAtomicFree (commit->req);
+  meta_kms_crtc_destroy_blobs (commit->adev->fd, commit->blobs);
+  g_array_free (commit->blobs, TRUE);
+  g_list_free (commit->color_crtcs);
+  g_list_free (commit->cursor_crtcs);
+  g_list_free (commit->color_acs);
+  g_list_free (commit->page_flips);
+  if (commit->log)
+    g_string_free (commit->log, TRUE);
+  g_free (commit);
+}
+
+/* The property @name of a KMS object, cached */
+static uint32_t
+atomic_prop (AtomicDevice *adev,
+             uint32_t      object_id,
+             uint32_t      object_type,
+             const char   *name)
+{
+  g_autofree char *key = g_strdup_printf ("%u:%s", object_id, name);
+  gpointer value;
+  uint32_t prop_id;
+
+  if (!adev->prop_ids)
+    adev->prop_ids = g_hash_table_new_full (g_str_hash, g_str_equal,
+                                            g_free, NULL);
+
+  if (g_hash_table_lookup_extended (adev->prop_ids, key, NULL, &value))
+    return GPOINTER_TO_UINT (value);
+
+  prop_id = find_property (adev->fd, object_id, object_type, name);
+  g_hash_table_insert (adev->prop_ids, g_steal_pointer (&key),
+                       GUINT_TO_POINTER (prop_id));
+
+  return prop_id;
+}
+
+static gboolean
+atomic_add (AtomicCommit *commit,
+            uint32_t      object_id,
+            uint32_t      object_type,
+            const char   *name,
+            uint64_t      value,
+            GError      **error)
+{
+  uint32_t prop_id = atomic_prop (commit->adev, object_id, object_type, name);
+
+  if (!prop_id ||
+      drmModeAtomicAddProperty (commit->req, object_id, prop_id, value) < 0)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                   "Can't set %s of KMS object %u atomically", name,
+                   object_id);
+      return FALSE;
+    }
+
+  return TRUE;
+}
+
+static MetaKmsDevice *
+get_update_entry_device (MetaKmsUpdate *update,
+                         GList         *(* get_list) (MetaKmsUpdate *update),
+                         gpointer       entry)
+{
+  if (get_list == meta_kms_update_get_mode_sets)
+    return meta_kms_crtc_get_device (((MetaKmsModeSet *) entry)->crtc);
+  if (get_list == meta_kms_update_get_crtc_gammas)
+    return meta_kms_crtc_get_device (((MetaKmsCrtcGamma *) entry)->crtc);
+  if (get_list == meta_kms_update_get_crtc_properties)
+    return meta_kms_crtc_get_device (((MetaKmsCrtcProperty *) entry)->crtc);
+  if (get_list == meta_kms_update_get_connector_properties)
+    return meta_kms_connector_get_device (
+      ((MetaKmsConnectorProperty *) entry)->connector);
+  if (get_list == meta_kms_update_get_plane_assignments)
+    return meta_kms_plane_get_device (((MetaKmsPlaneAssignment *) entry)->plane);
+  if (get_list == meta_kms_update_get_page_flips)
+    return meta_kms_crtc_get_device (((MetaKmsPageFlip *) entry)->crtc);
+
+  g_assert_not_reached ();
+}
+
+static GList *(* const update_lists[]) (MetaKmsUpdate *update) = {
+  meta_kms_update_get_mode_sets,
+  meta_kms_update_get_crtc_gammas,
+  meta_kms_update_get_crtc_properties,
+  meta_kms_update_get_connector_properties,
+  meta_kms_update_get_plane_assignments,
+  meta_kms_update_get_page_flips,
+};
+
+/* The devices @update touches, if all of them go atomic, else NULL */
+static GList *
+get_atomic_update_devices (MetaKmsImplSimple *impl_simple,
+                           MetaKmsUpdate     *update)
+{
+  GList *devices = NULL;
+  unsigned int i;
+  GList *l;
+
+  if (is_kms_legacy ())
+    return NULL;
+
+  for (i = 0; i < G_N_ELEMENTS (update_lists); i++)
+    {
+      for (l = update_lists[i] (update); l; l = l->next)
+        {
+          MetaKmsDevice *device;
+          AtomicDevice *adev;
+
+          if (update_lists[i] == meta_kms_update_get_page_flips &&
+              ((MetaKmsPageFlip *) l->data)->custom_page_flip_func)
+            goto legacy;
+
+          device = get_update_entry_device (update, update_lists[i], l->data);
+          adev = g_hash_table_lookup (impl_simple->atomic_devices, device);
+          if (!adev || adev->disabled)
+            goto legacy;
+
+          if (!g_list_find (devices, device))
+            devices = g_list_append (devices, device);
+        }
+    }
+
+  return devices;
+
+legacy:
+  g_list_free (devices);
+  return NULL;
+}
+
+/* Whether @update has only cursor plane assignments */
+static gboolean
+is_cursor_only_update (MetaKmsUpdate *update)
+{
+  GList *l;
+
+  if (meta_kms_update_get_mode_sets (update) ||
+      meta_kms_update_get_crtc_gammas (update) ||
+      meta_kms_update_get_crtc_properties (update) ||
+      meta_kms_update_get_connector_properties (update) ||
+      meta_kms_update_get_page_flips (update) ||
+      !meta_kms_update_get_plane_assignments (update))
+    return FALSE;
+
+  for (l = meta_kms_update_get_plane_assignments (update); l; l = l->next)
+    {
+      MetaKmsPlaneAssignment *plane_assignment = l->data;
+
+      if (meta_kms_plane_get_plane_type (plane_assignment->plane) !=
+          META_KMS_PLANE_TYPE_CURSOR)
+        return FALSE;
+    }
+
+  return TRUE;
+}
+
+static gboolean
+add_mode_set (AtomicCommit    *commit,
+              MetaKmsModeSet  *mode_set,
+              GError         **error)
+{
+  AtomicDevice *adev = commit->adev;
+  MetaKmsCrtc *crtc = mode_set->crtc;
+  uint32_t crtc_id = meta_kms_crtc_get_id (crtc);
+  uint32_t mode_blob_id = 0;
+  GList *l;
+
+  if (mode_set->drm_mode)
+    {
+      if (drmModeCreatePropertyBlob (adev->fd, mode_set->drm_mode,
+                                     sizeof (*mode_set->drm_mode),
+                                     &mode_blob_id) != 0)
+        {
+          g_set_error (error, G_IO_ERROR, g_io_error_from_errno (errno),
+                       "Creating a mode blob failed: %s", g_strerror (errno));
+          return FALSE;
+        }
+      g_array_append_val (commit->blobs, mode_blob_id);
+    }
+
+  ATOMIC_LOG (commit, " mode[crtc %u %s]", crtc_id,
+              mode_set->drm_mode ? mode_set->drm_mode->name : "off");
+
+  if (!atomic_add (commit, crtc_id, DRM_MODE_OBJECT_CRTC, "MODE_ID",
+                   mode_blob_id, error) ||
+      !atomic_add (commit, crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE",
+                   mode_set->drm_mode ? 1 : 0, error))
+    return FALSE;
+
+  /* The connectors it drives now, and those it doesn't anymore */
+  for (l = meta_kms_device_get_connectors (adev->device); l; l = l->next)
+    {
+      MetaKmsConnector *connector = l->data;
+      uint32_t connector_id = meta_kms_connector_get_id (connector);
+      const MetaKmsConnectorState *state =
+        meta_kms_connector_get_current_state (connector);
+
+      if (mode_set->drm_mode && g_list_find (mode_set->connectors, connector))
+        {
+          if (!atomic_add (commit, connector_id, DRM_MODE_OBJECT_CONNECTOR,
+                           "CRTC_ID", crtc_id, error))
+            return FALSE;
+        }
+      else if (state && state->current_crtc_id == crtc_id)
+        {
+          if (!atomic_add (commit, connector_id, DRM_MODE_OBJECT_CONNECTOR,
+                           "CRTC_ID", 0, error))
+            return FALSE;
+        }
+    }
+
+  /* A CRTC turned off has no planes */
+  if (!mode_set->drm_mode)
+    {
+      MetaKmsPlane *planes[] = {
+        meta_kms_device_get_primary_plane_for (adev->device, crtc),
+        meta_kms_device_get_cursor_plane_for (adev->device, crtc),
+      };
+      unsigned int i;
+
+      for (i = 0; i < G_N_ELEMENTS (planes); i++)
+        {
+          uint32_t plane_id;
+
+          if (!planes[i] || meta_kms_plane_is_fake (planes[i]))
+            continue;
+
+          plane_id = meta_kms_plane_get_id (planes[i]);
+          if (!atomic_add (commit, plane_id, DRM_MODE_OBJECT_PLANE,
+                           "FB_ID", 0, error) ||
+              !atomic_add (commit, plane_id, DRM_MODE_OBJECT_PLANE,
+                           "CRTC_ID", 0, error))
+            return FALSE;
+        }
+    }
+
+  commit->allow_modeset = TRUE;
+  commit->blocking = TRUE;
+
+  return TRUE;
+}
+
+static gboolean
+add_connector_property (AtomicCommit              *commit,
+                        MetaKmsConnectorProperty  *connector_property,
+                        GError                   **error)
+{
+  MetaKmsConnector *connector = connector_property->connector;
+  uint32_t connector_id = meta_kms_connector_get_id (connector);
+
+  /* DPMS is legacy only: the connector's CRTC goes off and on instead */
+  if (connector_property->prop_id ==
+      meta_kms_connector_get_dpms_prop_id (connector))
+    {
+      const MetaKmsConnectorState *state =
+        meta_kms_connector_get_current_state (connector);
+
+      if (!state || !state->current_crtc_id)
+        return TRUE;
+
+      ATOMIC_LOG (commit, " dpms[crtc %u %s]", state->current_crtc_id,
+                  connector_property->value == DRM_MODE_DPMS_ON ? "on" : "off");
+      commit->allow_modeset = TRUE;
+      commit->blocking = TRUE;
+      return atomic_add (commit, state->current_crtc_id, DRM_MODE_OBJECT_CRTC,
+                         "ACTIVE",
+                         connector_property->value == DRM_MODE_DPMS_ON,
+                         error);
+    }
+
+  ATOMIC_LOG (commit, " conn[%u prop %u=%" G_GUINT64_FORMAT "]",
+              connector_id, connector_property->prop_id,
+              connector_property->value);
+
+  /* Connector properties (color format, RGB range, HDR metadata, color
+   * space) may need a mode set to change, which the legacy call allowed */
+  commit->allow_modeset = TRUE;
+  commit->blocking = TRUE;
+
+  if (drmModeAtomicAddProperty (commit->req, connector_id,
+                                connector_property->prop_id,
+                                connector_property->value) < 0)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                   "Can't set property %u of connector %u atomically",
+                   connector_property->prop_id, connector_id);
+      return FALSE;
+    }
+
+  return TRUE;
+}
+
+static gboolean
+add_primary_plane_assignment (AtomicCommit            *commit,
+                              MetaKmsPlaneAssignment  *plane_assignment,
+                              GError                 **error)
+{
+  uint32_t plane_id = meta_kms_plane_get_id (plane_assignment->plane);
+  uint32_t crtc_id = meta_kms_crtc_get_id (plane_assignment->crtc);
+  const MetaFixed16Rectangle *src = &plane_assignment->src_rect;
+  const MetaFixed16Rectangle *dst = &plane_assignment->dst_rect;
+  GList *l;
+
+  ATOMIC_LOG (commit, " plane[%u fb %u]", plane_id, plane_assignment->fb_id);
+
+  if (!plane_assignment->fb_id)
+    return atomic_add (commit, plane_id, DRM_MODE_OBJECT_PLANE,
+                       "FB_ID", 0, error) &&
+           atomic_add (commit, plane_id, DRM_MODE_OBJECT_PLANE,
+                       "CRTC_ID", 0, error);
+
+  if (!atomic_add (commit, plane_id, DRM_MODE_OBJECT_PLANE,
+                   "FB_ID", plane_assignment->fb_id, error) ||
+      !atomic_add (commit, plane_id, DRM_MODE_OBJECT_PLANE,
+                   "CRTC_ID", crtc_id, error) ||
+      !atomic_add (commit, plane_id, DRM_MODE_OBJECT_PLANE,
+                   "SRC_X", (uint64_t) src->x, error) ||
+      !atomic_add (commit, plane_id, DRM_MODE_OBJECT_PLANE,
+                   "SRC_Y", (uint64_t) src->y, error) ||
+      !atomic_add (commit, plane_id, DRM_MODE_OBJECT_PLANE,
+                   "SRC_W", (uint64_t) src->width, error) ||
+      !atomic_add (commit, plane_id, DRM_MODE_OBJECT_PLANE,
+                   "SRC_H", (uint64_t) src->height, error) ||
+      !atomic_add (commit, plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_X",
+                   (uint64_t) (int64_t) meta_fixed_16_to_int (dst->x), error) ||
+      !atomic_add (commit, plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_Y",
+                   (uint64_t) (int64_t) meta_fixed_16_to_int (dst->y), error) ||
+      !atomic_add (commit, plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W",
+                   (uint64_t) meta_fixed_16_to_int (dst->width), error) ||
+      !atomic_add (commit, plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H",
+                   (uint64_t) meta_fixed_16_to_int (dst->height), error))
+    return FALSE;
+
+  for (l = plane_assignment->plane_properties; l; l = l->next)
+    {
+      MetaKmsProperty *prop = l->data;
+
+      if (drmModeAtomicAddProperty (commit->req, plane_id,
+                                    prop->prop_id, prop->value) < 0)
+        {
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                       "Can't set property %u of plane %u atomically",
+                       prop->prop_id, plane_id);
+          return FALSE;
+        }
+    }
+
+  return TRUE;
+}
+
+static gboolean
+add_cursor_state (AtomicCommit  *commit,
+                  AtomicCrtc    *ac,
+                  GError       **error)
+{
+  if (g_list_find (commit->cursor_crtcs, ac))
+    return TRUE;
+
+  if (!add_atomic_cursor_properties (ac, commit->req))
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                   "Can't set the cursor of CRTC %u atomically", ac->crtc_id);
+      return FALSE;
+    }
+
+  commit->cursor_crtcs = g_list_prepend (commit->cursor_crtcs, ac);
+  return TRUE;
+}
+
+static gboolean
+add_plane_assignment (AtomicCommit            *commit,
+                      MetaKmsPlaneAssignment  *plane_assignment,
+                      GError                 **error)
+{
+  AtomicCrtc *ac;
+
+  if (meta_kms_plane_get_plane_type (plane_assignment->plane) !=
+      META_KMS_PLANE_TYPE_CURSOR)
+    {
+      if (!commit->page_flip || commit->allow_modeset)
+        commit->blocking = TRUE;
+      return add_primary_plane_assignment (commit, plane_assignment, error);
+    }
+
+  if (meta_kms_plane_is_fake (plane_assignment->plane))
+    return TRUE;
+
+  ac = get_atomic_crtc (commit->adev, commit->adev->device,
+                        plane_assignment->crtc);
+  if (!ac)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                   "No atomic cursor for CRTC %u",
+                   meta_kms_crtc_get_id (plane_assignment->crtc));
+      return FALSE;
+    }
+
+  if (!atomic_crtc_set (ac, plane_assignment))
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                   "Can't make a framebuffer of the cursor");
+      return FALSE;
+    }
+
+  return add_cursor_state (commit, ac, error);
+}
+
+static gboolean
+add_crtc_gamma (AtomicCommit       *commit,
+                MetaKmsCrtcGamma   *gamma,
+                GError            **error)
+{
+  if (!meta_kms_crtc_add_color_state (gamma->crtc, commit->adev->fd,
+                                      commit->req, commit->blobs,
+                                      gamma->size, gamma->red, gamma->green,
+                                      gamma->blue, error))
+    return FALSE;
+
+  {
+    AtomicCrtc *ac = commit->adev->crtcs ?
+      g_hash_table_lookup (commit->adev->crtcs, gamma->crtc) : NULL;
+
+    if (ac)
+      commit->color_acs = g_list_prepend (commit->color_acs, ac);
+  }
+
+  ATOMIC_LOG (commit, " color[crtc %u %s]", meta_kms_crtc_get_id (gamma->crtc),
+              meta_kms_crtc_wants_bt2100_in_plane (gamma->crtc) ?
+              "bt2100-plane" :
+              meta_kms_crtc_has_sdr_to_display (gamma->crtc) ?
+              "sdr-mapping" : "ramp");
+  commit->color_crtcs = g_list_prepend (commit->color_crtcs, gamma->crtc);
+  commit->blocking = TRUE;
+  return TRUE;
+}
+
+/* Whether @entry of @update goes in @commit (all of its device, or its CRTC) */
+static gboolean
+entry_is_for_commit (AtomicCommit  *commit,
+                     MetaKmsUpdate *update,
+                     GList         *(* get_list) (MetaKmsUpdate *update),
+                     gpointer       entry)
+{
+  MetaKmsCrtc *crtc = NULL;
+
+  if (get_update_entry_device (update, get_list, entry) != commit->adev->device)
+    return FALSE;
+
+  if (!commit->crtc)
+    return TRUE;
+
+  if (get_list == meta_kms_update_get_crtc_gammas)
+    crtc = ((MetaKmsCrtcGamma *) entry)->crtc;
+  else if (get_list == meta_kms_update_get_crtc_properties)
+    crtc = ((MetaKmsCrtcProperty *) entry)->crtc;
+  else if (get_list == meta_kms_update_get_plane_assignments)
+    crtc = ((MetaKmsPlaneAssignment *) entry)->crtc;
+  else if (get_list == meta_kms_update_get_page_flips)
+    crtc = ((MetaKmsPageFlip *) entry)->crtc;
+
+  return crtc == commit->crtc;
+}
+
+static gboolean
+build_atomic_commit (AtomicCommit   *commit,
+                     MetaKmsUpdate  *update,
+                     GError        **error)
+{
+  int fd = commit->adev->fd;
+  GList *l;
+
+  for (l = meta_kms_update_get_page_flips (update); l; l = l->next)
+    {
+      if (entry_is_for_commit (commit, update,
+                               meta_kms_update_get_page_flips, l->data))
+        commit->page_flips = g_list_append (commit->page_flips, l->data);
+    }
+  if (commit->crtc && commit->page_flips)
+    commit->page_flip = commit->page_flips->data;
+
+  for (l = meta_kms_update_get_connector_properties (update); l; l = l->next)
+    {
+      if (entry_is_for_commit (commit, update,
+                               meta_kms_update_get_connector_properties,
+                               l->data) &&
+          !add_connector_property (commit, l->data, error))
+        return FALSE;
+    }
+
+  for (l = meta_kms_update_get_mode_sets (update); l; l = l->next)
+    {
+      if (entry_is_for_commit (commit, update,
+                               meta_kms_update_get_mode_sets, l->data) &&
+          !add_mode_set (commit, l->data, error))
+        return FALSE;
+    }
+
+  for (l = meta_kms_update_get_crtc_gammas (update); l; l = l->next)
+    {
+      if (entry_is_for_commit (commit, update,
+                               meta_kms_update_get_crtc_gammas, l->data) &&
+          !add_crtc_gamma (commit, l->data, error))
+        return FALSE;
+    }
+
+  for (l = meta_kms_update_get_crtc_properties (update); l; l = l->next)
+    {
+      MetaKmsCrtcProperty *crtc_property = l->data;
+
+      if (!entry_is_for_commit (commit, update,
+                                meta_kms_update_get_crtc_properties, l->data))
+        continue;
+
+      commit->blocking = TRUE;
+      if (drmModeAtomicAddProperty (commit->req,
+                                    meta_kms_crtc_get_id (crtc_property->crtc),
+                                    crtc_property->prop_id,
+                                    crtc_property->value) < 0)
+        {
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                       "Can't set a property of CRTC %u atomically",
+                       meta_kms_crtc_get_id (crtc_property->crtc));
+          return FALSE;
+        }
+    }
+
+  for (l = meta_kms_update_get_plane_assignments (update); l; l = l->next)
+    {
+      if (entry_is_for_commit (commit, update,
+                               meta_kms_update_get_plane_assignments,
+                               l->data) &&
+          !add_plane_assignment (commit, l->data, error))
+        return FALSE;
+    }
+
+  /* Cursor state waiting for the CRTC goes with its page flip */
+  if (commit->page_flip)
+    {
+      AtomicCrtc *ac = g_hash_table_lookup (commit->adev->crtcs,
+                                            commit->page_flip->crtc);
+
+      if (ac && ac->usable && ac->dirty && !add_cursor_state (commit, ac, error))
+        return FALSE;
+
+      /* A waiting gamma update too, unless this update brings one */
+      if (ac && ac->usable && ac->color_dirty &&
+          !g_list_find (commit->color_crtcs, commit->page_flip->crtc))
+        {
+          if (!add_atomic_crtc_color (ac, commit->req, commit->blobs))
+            {
+              g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                           "Can't add CRTC %u's color update", ac->crtc_id);
+              return FALSE;
+            }
+          commit->color_crtcs = g_list_prepend (commit->color_crtcs, ac->crtc);
+          commit->color_acs = g_list_prepend (commit->color_acs, ac);
+        }
+    }
+
+  /* A commit that may change modes rebuilds the planes of its CRTCs on
+   * amdgpu: those whose view the plane converts to PQ get their color
+   * pipeline in it again (see meta_kms_crtc_add_bt2100_in_plane_again()) */
+  if (commit->allow_modeset)
+    {
+      for (l = meta_kms_device_get_crtcs (commit->adev->device); l; l = l->next)
+        {
+          MetaKmsCrtc *crtc = l->data;
+
+          if (g_list_find (commit->color_crtcs, crtc))
+            continue;
+
+          if (meta_kms_crtc_wants_bt2100_in_plane (crtc) &&
+              meta_kms_crtc_is_bt2100_in_plane_programmed (crtc))
+            ATOMIC_LOG (commit, " color-again[crtc %u]",
+                        meta_kms_crtc_get_id (crtc));
+          if (!meta_kms_crtc_add_bt2100_in_plane_again (crtc, fd, commit->req,
+                                                        commit->blobs, error))
+            return FALSE;
+        }
+    }
+
+  return TRUE;
+}
+
+/* Sends @commit; FALSE with @error if refused. A non-blocking page flip
+ * refused because the CRTC is busy is retried a frame later, as a legacy
+ * one is. */
+static gboolean
+send_atomic_commit (MetaKmsImplSimple  *impl_simple,
+                    MetaKmsUpdate      *update,
+                    AtomicCommit       *commit,
+                    GError            **error)
+{
+  MetaKmsImpl *impl = META_KMS_IMPL (impl_simple);
+  MetaKmsPageFlip *page_flip = commit->page_flip;
+  g_autoptr (MetaKmsPageFlipData) page_flip_data = NULL;
+  uint32_t flags = 0;
+  GList *l;
+  int ret;
+
+  /* A commit for the whole device changes modes: its page flips are
+   * reported from an idle callback */
+  if (!commit->crtc)
+    page_flip = NULL;
+
+  if (!page_flip)
+    commit->blocking = TRUE;
+
+  if (commit->allow_modeset)
+    flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
+  if (!commit->blocking)
+    flags |= DRM_MODE_ATOMIC_NONBLOCK;
+
+  if (page_flip)
+    page_flip_data = meta_kms_page_flip_data_new (impl,
+                                                  page_flip->crtc,
+                                                  page_flip->feedback,
+                                                  page_flip->user_data);
+
+  /* After a mode set the frame is reported from an idle callback instead */
+  if (page_flip && !commit->allow_modeset)
+    {
+      flags |= DRM_MODE_PAGE_FLIP_EVENT;
+      if (page_flip->async && !commit->blocking)
+        flags |= DRM_MODE_PAGE_FLIP_ASYNC;
+    }
+
+  /* Nothing to change (a DPMS update for a connector without CRTC) */
+  if (!page_flip && !commit->page_flips &&
+      drmModeAtomicGetCursor (commit->req) == 0)
+    return TRUE;
+
+  ret = drmModeAtomicCommit (commit->adev->fd, commit->req, flags,
+                             (flags & DRM_MODE_PAGE_FLIP_EVENT) ?
+                             meta_kms_page_flip_data_ref (page_flip_data) :
+                             NULL);
+
+  /* The driver may not flip this buffer at once: at the vertical blank */
+  if (ret == -EINVAL && (flags & DRM_MODE_PAGE_FLIP_ASYNC))
+    {
+      meta_kms_page_flip_data_unref (page_flip_data);
+      flags &= ~DRM_MODE_PAGE_FLIP_ASYNC;
+      ret = drmModeAtomicCommit (commit->adev->fd, commit->req, flags,
+                                 meta_kms_page_flip_data_ref (page_flip_data));
+    }
+
+  if (ret != 0 && (flags & DRM_MODE_PAGE_FLIP_EVENT))
+    meta_kms_page_flip_data_unref (page_flip_data);
+
+  if (ret == -EBUSY && page_flip && !commit->blocking)
+    {
+      MetaKmsPlaneAssignment *plane_assignment =
+        meta_kms_update_get_primary_plane_assignment (update, page_flip->crtc);
+
+      for (l = commit->color_crtcs; l; l = l->next)
+        meta_kms_crtc_color_state_discarded (l->data);
+
+      schedule_retry_page_flip (impl_simple,
+                                page_flip->crtc,
+                                plane_assignment ? plane_assignment->fb_id : 0,
+                                get_cached_crtc_refresh_rate (impl_simple,
+                                                              page_flip->crtc),
+                                page_flip_data,
+                                NULL, NULL);
+      atomic_crtc_flip_issued (impl_simple, page_flip->crtc);
+      return TRUE;
+    }
+
+  if (ret != 0)
+    {
+      for (l = commit->color_crtcs; l; l = l->next)
+        meta_kms_crtc_color_state_discarded (l->data);
+
+      if (commit->log)
+        g_message ("KMSATOMIC %s FAILED (%s):%s",
+                   meta_kms_device_get_path (commit->adev->device),
+                   g_strerror (-ret), commit->log->str);
+
+      if (commit->crtc)
+        g_set_error (error, G_IO_ERROR, g_io_error_from_errno (-ret),
+                     "Atomic commit on %s, CRTC %u failed: %s",
+                     meta_kms_device_get_path (commit->adev->device),
+                     meta_kms_crtc_get_id (commit->crtc), g_strerror (-ret));
+      else
+        g_set_error (error, G_IO_ERROR, g_io_error_from_errno (-ret),
+                     "Atomic commit on %s failed: %s",
+                     meta_kms_device_get_path (commit->adev->device),
+                     g_strerror (-ret));
+
+      /* A refused direct scanout is followed by a composited frame, which
+       * goes through; frames refused on and on would leave the CRTC frozen.
+       * A refused mode set (a mode the monitor can't take) doesn't count. */
+      if (page_flip && !commit->blocking &&
+          ++commit->adev->refused_flips >= MAX_REFUSED_FLIPS)
+        commit->adev->disable_ret = ret;
+
+      return FALSE;
+    }
+
+  if (page_flip)
+    commit->adev->refused_flips = 0;
+
+  if (commit->log && (!commit->crtc || commit->blocking))
+    g_message ("KMSATOMIC %s%s%s:%s",
+               meta_kms_device_get_path (commit->adev->device),
+               commit->allow_modeset ? " modeset" : "",
+               commit->blocking ? " blocking" : "",
+               commit->log->str);
+
+  for (l = commit->color_crtcs; l; l = l->next)
+    meta_kms_crtc_color_state_committed (l->data);
+  for (l = commit->color_acs; l; l = l->next)
+    ((AtomicCrtc *) l->data)->color_dirty = FALSE;
+  for (l = commit->cursor_crtcs; l; l = l->next)
+    atomic_crtc_committed (l->data);
+
+  if (!commit->crtc)
+    {
+      for (l = commit->page_flips; l; l = l->next)
+        {
+          MetaKmsPageFlip *device_page_flip = l->data;
+          MetaKmsPageFlipData *device_page_flip_data;
+
+          device_page_flip_data =
+            meta_kms_page_flip_data_new (impl,
+                                         device_page_flip->crtc,
+                                         device_page_flip->feedback,
+                                         device_page_flip->user_data);
+          queue_mode_set_fallback_feedback (impl_simple, device_page_flip_data);
+          meta_kms_page_flip_data_unref (device_page_flip_data);
+        }
+    }
+
+  if (page_flip)
+    {
+      if (commit->allow_modeset)
+        queue_mode_set_fallback_feedback (impl_simple, page_flip_data);
+      else
+        atomic_crtc_flip_issued (impl_simple, page_flip->crtc);
+    }
+
+  return TRUE;
+}
+
+static void
+add_crtc_once (GList       **crtcs,
+               MetaKmsCrtc  *crtc)
+{
+  if (!g_list_find (*crtcs, crtc))
+    *crtcs = g_list_append (*crtcs, crtc);
+}
+
+/* The commits for @device's part of @update (see "Atomic KMS" above) */
+static GList *
+create_atomic_commits (AtomicDevice  *adev,
+                       MetaKmsUpdate *update)
+{
+  MetaKmsDevice *device = adev->device;
+  g_autoptr (GList) crtcs = NULL;
+  GList *commits = NULL;
+  gboolean whole_device = FALSE;
+  GList *l;
+
+  for (l = meta_kms_update_get_mode_sets (update); l; l = l->next)
+    {
+      if (meta_kms_crtc_get_device (((MetaKmsModeSet *) l->data)->crtc) == device)
+        whole_device = TRUE;
+    }
+  for (l = meta_kms_update_get_connector_properties (update); l; l = l->next)
+    {
+      MetaKmsConnectorProperty *connector_property = l->data;
+
+      if (meta_kms_connector_get_device (connector_property->connector) ==
+          device)
+        whole_device = TRUE;
+    }
+
+  if (whole_device)
+    return g_list_append (NULL, atomic_commit_new (adev, NULL));
+
+  for (l = meta_kms_update_get_crtc_gammas (update); l; l = l->next)
+    {
+      MetaKmsCrtc *crtc = ((MetaKmsCrtcGamma *) l->data)->crtc;
+
+      if (meta_kms_crtc_get_device (crtc) == device)
+        add_crtc_once (&crtcs, crtc);
+    }
+  for (l = meta_kms_update_get_crtc_properties (update); l; l = l->next)
+    {
+      MetaKmsCrtc *crtc = ((MetaKmsCrtcProperty *) l->data)->crtc;
+
+      if (meta_kms_crtc_get_device (crtc) == device)
+        add_crtc_once (&crtcs, crtc);
+    }
+  for (l = meta_kms_update_get_plane_assignments (update); l; l = l->next)
+    {
+      MetaKmsPlaneAssignment *plane_assignment = l->data;
+
+      if (meta_kms_plane_get_device (plane_assignment->plane) == device)
+        add_crtc_once (&crtcs, plane_assignment->crtc);
+    }
+  for (l = meta_kms_update_get_page_flips (update); l; l = l->next)
+    {
+      MetaKmsCrtc *crtc = ((MetaKmsPageFlip *) l->data)->crtc;
+
+      if (meta_kms_crtc_get_device (crtc) == device)
+        add_crtc_once (&crtcs, crtc);
+    }
+
+  for (l = crtcs; l; l = l->next)
+    commits = g_list_append (commits, atomic_commit_new (adev, l->data));
+
+  return commits;
+}
+
+static void
+remember_mode_sets (MetaKmsImplSimple *impl_simple,
+                    MetaKmsUpdate     *update)
+{
+  GList *l;
+
+  for (l = meta_kms_update_get_mode_sets (update); l; l = l->next)
+    {
+      MetaKmsModeSet *mode_set = l->data;
+
+      if (mode_set->drm_mode)
+        g_hash_table_replace (impl_simple->cached_mode_sets,
+                              mode_set->crtc,
+                              cached_mode_set_new (mode_set->connectors,
+                                                   mode_set->drm_mode));
+      else
+        g_hash_table_remove (impl_simple->cached_mode_sets, mode_set->crtc);
+    }
+
+  mode_set_color_properties (update, COLOR_PROPERTIES_REMEMBER);
+}
+
+/* Keeps the gamma update for the CRTC's next page flip, or a commit of its
+ * own when it isn't flipping (see schedule_atomic_cursor_commit()): a
+ * Night Light fade sends one every 50 ms, which as blocking commits each
+ * waited for a vertical blank in the compositor, and a newer one replaces
+ * one still waiting */
+static void
+store_atomic_crtc_color (MetaKmsImplSimple *impl_simple,
+                         AtomicCrtc        *ac,
+                         MetaKmsCrtcGamma  *gamma)
+{
+  g_clear_pointer (&ac->color_ramp, g_free);
+  ac->color_size = 0;
+  if (gamma->size > 0 && gamma->red)
+    {
+      ac->color_ramp = g_new (uint16_t, 3 * gamma->size);
+      memcpy (ac->color_ramp, gamma->red, gamma->size * sizeof (uint16_t));
+      memcpy (ac->color_ramp + gamma->size, gamma->green,
+              gamma->size * sizeof (uint16_t));
+      memcpy (ac->color_ramp + 2 * gamma->size, gamma->blue,
+              gamma->size * sizeof (uint16_t));
+      ac->color_size = gamma->size;
+    }
+  ac->color_dirty = TRUE;
+
+  schedule_atomic_cursor_commit (impl_simple, ac);
+}
+
+/* Takes an update with only gamma updates (see store_atomic_crtc_color()),
+ * if every CRTC in it can */
+static gboolean
+store_gamma_only_update (MetaKmsImplSimple *impl_simple,
+                         MetaKmsUpdate     *update)
+{
+  GList *l;
+
+  if (!meta_kms_update_get_crtc_gammas (update) ||
+      meta_kms_update_get_mode_sets (update) ||
+      meta_kms_update_get_crtc_properties (update) ||
+      meta_kms_update_get_connector_properties (update) ||
+      meta_kms_update_get_plane_assignments (update) ||
+      meta_kms_update_get_page_flips (update))
+    return FALSE;
+
+  for (l = meta_kms_update_get_crtc_gammas (update); l; l = l->next)
+    {
+      MetaKmsCrtcGamma *gamma = l->data;
+      MetaKmsDevice *device = meta_kms_crtc_get_device (gamma->crtc);
+      AtomicDevice *adev = g_hash_table_lookup (impl_simple->atomic_devices,
+                                                device);
+
+      if (!adev || adev->disabled ||
+          !get_atomic_crtc (adev, device, gamma->crtc))
+        return FALSE;
+    }
+
+  for (l = meta_kms_update_get_crtc_gammas (update); l; l = l->next)
+    {
+      MetaKmsCrtcGamma *gamma = l->data;
+      MetaKmsDevice *device = meta_kms_crtc_get_device (gamma->crtc);
+      AtomicDevice *adev = g_hash_table_lookup (impl_simple->atomic_devices,
+                                                device);
+
+      store_atomic_crtc_color (impl_simple,
+                               get_atomic_crtc (adev, device, gamma->crtc),
+                               gamma);
+    }
+
+  return TRUE;
+}
+
+/*
+ * Sends @update as atomic commits. Returns NULL, with nothing sent, when
+ * the legacy path should take it (an atomic mode set refused: the legacy
+ * path retries with other color formats).
+ */
+static MetaKmsFeedback *
+process_update_atomic (MetaKmsImplSimple *impl_simple,
+                       MetaKmsUpdate     *update,
+                       GList             *devices)
+{
+  MetaKmsImpl *impl = META_KMS_IMPL (impl_simple);
+  GList *commits = NULL;
+  GList *sent_flips = NULL;
+  GError *error = NULL;
+  gboolean any_sent = FALSE;
+  AtomicDevice *disable_adev = NULL;
+  GList *l;
+
+  for (l = devices; l; l = l->next)
+    {
+      AtomicDevice *adev = g_hash_table_lookup (impl_simple->atomic_devices,
+                                                l->data);
+
+      commits = g_list_concat (commits, create_atomic_commits (adev, update));
+    }
+
+  for (l = commits; l; l = l->next)
+    {
+      AtomicCommit *commit = l->data;
+
+      if (!build_atomic_commit (commit, update, &error))
+        {
+          GList *k;
+
+          for (k = commit->color_crtcs; k; k = k->next)
+            meta_kms_crtc_color_state_discarded (k->data);
+          break;
+        }
+
+      if (!send_atomic_commit (impl_simple, update, commit, &error))
+        {
+          disable_adev = commit->adev;
+          break;
+        }
+
+      any_sent = TRUE;
+      sent_flips = g_list_concat (sent_flips,
+                                  g_list_copy (commit->page_flips));
+    }
+
+  g_list_free_full (commits, (GDestroyNotify) atomic_commit_free);
+
+  /* Page flips refused on and on: legacy mode setting from now on */
+  if (disable_adev && disable_adev->disable_ret)
+    {
+      int ret = disable_adev->disable_ret;
+
+      disable_adev->disable_ret = 0;
+      atomic_device_disable (disable_adev, "drmModeAtomicCommit", ret);
+    }
+
+  if (error && !any_sent && meta_kms_update_get_mode_sets (update))
+    {
+      static gboolean warned = FALSE;
+
+      if (!warned)
+        {
+          warned = TRUE;
+          g_warning ("%s; using legacy calls for this update", error->message);
+        }
+      g_error_free (error);
+      g_list_free (sent_flips);
+      return NULL;
+    }
+
+  if (error)
+    {
+      GList *failed_planes = generate_all_failed_feedbacks (update);
+
+      for (l = meta_kms_update_get_page_flips (update); l; l = l->next)
+        {
+          if (!g_list_find (sent_flips, l->data))
+            discard_page_flip (impl, update, l->data);
+        }
+      g_list_free (sent_flips);
+
+      return meta_kms_feedback_new_failed (failed_planes, error);
+    }
+
+  g_list_free (sent_flips);
+  remember_mode_sets (impl_simple, update);
+
+  return meta_kms_feedback_new_passed ();
+}
+
 static MetaKmsFeedback *
 meta_kms_impl_simple_process_update (MetaKmsImpl   *impl,
                                      MetaKmsUpdate *update)
@@ -1912,6 +3085,27 @@ meta_kms_impl_simple_process_update (MetaKmsImpl   *impl,
   GList *l;
 
   meta_assert_in_kms_impl (meta_kms_impl_get_kms (impl));
+
+  /* Atomic, unless a device can't (see "Atomic KMS" above); cursor-only
+   * updates go out as before, through atomic cursor commits */
+  if (!is_cursor_only_update (update))
+    {
+      MetaKmsImplSimple *impl_simple = META_KMS_IMPL_SIMPLE (impl);
+      g_autoptr (GList) devices = get_atomic_update_devices (impl_simple,
+                                                              update);
+
+      if (devices)
+        {
+          MetaKmsFeedback *feedback;
+
+          if (store_gamma_only_update (impl_simple, update))
+            return meta_kms_feedback_new_passed ();
+
+          feedback = process_update_atomic (impl_simple, update, devices);
+          if (feedback)
+            return feedback;
+        }
+    }
 
   if (!process_entries (impl,
                         update,
