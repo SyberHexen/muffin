@@ -41,6 +41,17 @@ typedef enum _MetaKmsAssignPlaneFlag
   META_KMS_ASSIGN_PLANE_FLAG_FB_UNCHANGED = 1 << 0,
 } MetaKmsAssignPlaneFlag;
 
+/* What a primary plane shows, for its color pipeline (see
+ * meta_kms_crtc_set_bt2100_in_plane()) */
+typedef enum _MetaKmsPlaneColor
+{
+  META_KMS_PLANE_COLOR_COMPOSITED = 0,  /* the view, composited */
+  META_KMS_PLANE_COLOR_SCANOUT,         /* a client buffer in the encoding
+                                         * the view is composited in */
+  META_KMS_PLANE_COLOR_SCANOUT_PQ,      /* a client buffer in the output's
+                                         * PQ signal */
+} MetaKmsPlaneColor;
+
 struct _MetaKmsPageFlipFeedback
 {
   void (* flipped) (MetaKmsCrtc  *crtc,
@@ -96,6 +107,9 @@ MetaKmsPlaneAssignment * meta_kms_update_assign_plane (MetaKmsUpdate          *u
                                                        MetaFixed16Rectangle    src_rect,
                                                        MetaFixed16Rectangle    dst_rect,
                                                        MetaKmsAssignPlaneFlag  flags);
+
+void meta_kms_plane_assignment_set_color (MetaKmsPlaneAssignment *plane_assignment,
+                                          MetaKmsPlaneColor       color);
 
 MetaKmsPlaneAssignment * meta_kms_update_unassign_plane (MetaKmsUpdate *update,
                                                          MetaKmsCrtc   *crtc,

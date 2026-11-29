@@ -26,7 +26,37 @@
 
 #include "backends/native/meta-drm-buffer.h"
 
-G_DEFINE_ABSTRACT_TYPE (MetaDrmBuffer, meta_drm_buffer, G_TYPE_OBJECT)
+typedef struct _MetaDrmBufferPrivate
+{
+  gboolean pq;
+} MetaDrmBufferPrivate;
+
+G_DEFINE_ABSTRACT_TYPE_WITH_PRIVATE (MetaDrmBuffer, meta_drm_buffer,
+                                     G_TYPE_OBJECT)
+
+/**
+ * meta_drm_buffer_set_pq:
+ *
+ * Says the buffer holds an output's PQ signal (HDR10: PQ, BT.2020) rather
+ * than the encoding views are composited in: scanned out on an output whose
+ * plane converts views to PQ, it goes past that conversion.
+ */
+void
+meta_drm_buffer_set_pq (MetaDrmBuffer *buffer,
+                        gboolean       pq)
+{
+  MetaDrmBufferPrivate *priv = meta_drm_buffer_get_instance_private (buffer);
+
+  priv->pq = pq;
+}
+
+gboolean
+meta_drm_buffer_is_pq (MetaDrmBuffer *buffer)
+{
+  MetaDrmBufferPrivate *priv = meta_drm_buffer_get_instance_private (buffer);
+
+  return priv->pq;
+}
 
 uint32_t
 meta_drm_buffer_get_fb_id (MetaDrmBuffer *buffer)

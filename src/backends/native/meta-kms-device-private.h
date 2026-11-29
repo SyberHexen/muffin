@@ -38,4 +38,7 @@ void meta_kms_device_add_fake_plane_in_impl (MetaKmsDevice    *device,
 void meta_kms_device_set_has_atomic_cursor_in_impl (MetaKmsDevice *device,
                                                     gboolean       has_atomic_cursor);
 
+void meta_kms_device_set_uses_atomic_mode_setting_in_impl (MetaKmsDevice *device,
+                                                           gboolean       uses);
+
 #endif /* META_KMS_DEVICE_PRIVATE_H */

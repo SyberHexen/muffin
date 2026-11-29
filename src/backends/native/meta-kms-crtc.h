@@ -25,6 +25,7 @@
 #include <xf86drmMode.h>
 
 #include "backends/native/meta-kms-types.h"
+#include "backends/native/meta-kms-update.h"
 #include "meta/boxes.h"
 
 typedef struct _MetaKmsCrtcState
@@ -147,6 +148,14 @@ gboolean meta_kms_crtc_add_bt2100_in_plane_again (MetaKmsCrtc       *crtc,
                                                   drmModeAtomicReq  *req,
                                                   GArray            *blobs,
                                                   GError           **error);
+
+gboolean meta_kms_crtc_add_plane_color (MetaKmsCrtc        *crtc,
+                                        int                 fd,
+                                        drmModeAtomicReq   *req,
+                                        GArray             *blobs,
+                                        MetaKmsPlaneColor   color,
+                                        gboolean           *added,
+                                        GError            **error);
 
 void meta_kms_crtc_color_state_committed (MetaKmsCrtc *crtc);
 

@@ -214,6 +214,9 @@ typedef struct _MetaOnscreenNative
   /* Redraw the whole frame every time instead of trusting the buffer age */
   gboolean full_redraws;
 
+  /* The next framebuffer is a client buffer scanned out directly */
+  gboolean next_fb_is_scanout;
+
   struct {
     struct gbm_surface *surface;
     MetaDrmBuffer *current_fb;
@@ -1496,6 +1499,7 @@ meta_onscreen_native_flip_crtc (CoglOnscreen     *onscreen,
   MetaRendererNativeGpuData *renderer_gpu_data;
   MetaGpuKms *gpu_kms;
   MetaOnscreenNativeSecondaryGpuState *secondary_gpu_state = NULL;
+  MetaKmsPlaneAssignment *plane_assignment;
   uint32_t fb_id;
 
   gpu_kms = META_GPU_KMS (meta_crtc_get_gpu (crtc));
@@ -1517,7 +1521,16 @@ meta_onscreen_native_flip_crtc (CoglOnscreen     *onscreen,
           fb_id = meta_drm_buffer_get_fb_id (secondary_gpu_state->gbm.next_fb);
         }
 
-      meta_crtc_kms_assign_primary_plane (crtc, fb_id, kms_update);
+      plane_assignment = meta_crtc_kms_assign_primary_plane (crtc, fb_id,
+                                                             kms_update);
+      /* A client buffer scanned out goes through the plane's color
+       * pipeline as the view would, or past it if it already is the
+       * output's PQ signal */
+      if (onscreen_native->next_fb_is_scanout && gpu_kms == render_gpu)
+        meta_kms_plane_assignment_set_color (
+          plane_assignment,
+          meta_drm_buffer_is_pq (onscreen_native->gbm.next_fb) ?
+          META_KMS_PLANE_COLOR_SCANOUT_PQ : META_KMS_PLANE_COLOR_SCANOUT);
       meta_crtc_kms_page_flip (crtc,
                                &page_flip_feedback,
                                g_object_ref (view),
@@ -2432,6 +2445,7 @@ meta_onscreen_native_swap_buffers_with_damage (CoglOnscreen *onscreen,
   ensure_crtc_modes (onscreen, kms_update);
 
   onscreen_native->pending_queue_swap_notify_frame_count = renderer_native->frame_counter;
+  onscreen_native->next_fb_is_scanout = FALSE;
   meta_onscreen_native_flip_crtcs (onscreen, kms_update);
 
   /*
@@ -2616,11 +2630,25 @@ meta_onscreen_native_is_buffer_scanout_compatible (CoglOnscreen *onscreen,
   if (gbm_bo_get_format (gbm_bo) != drm_format)
     {
       uint32_t fb_format = gbm_bo_get_format (gbm_bo);
+      MetaKmsCrtc *kms_crtc = meta_crtc_kms_get_kms_crtc (onscreen_native->crtc);
 
-      LOG_SCANOUT_REJECT (onscreen_native,
-                          "crtc %ld: format %.4s != onscreen %.4s\n",
-                          crtc_id, (char *) &drm_format, (char *) &fb_format);
-      return FALSE;
+      /* A legacy page flip can't change the format; an atomic commit can,
+       * to one the primary plane takes (with an explicit modifier) */
+      if (!meta_kms_device_uses_atomic_mode_setting (
+            meta_kms_crtc_get_device (kms_crtc)) ||
+          drm_modifier == DRM_FORMAT_MOD_INVALID ||
+          !meta_crtc_kms_supports_modifier (onscreen_native->crtc, drm_format,
+                                            drm_modifier))
+        {
+          LOG_SCANOUT_REJECT (onscreen_native,
+                              "crtc %ld: format %.4s != onscreen %.4s\n",
+                              crtc_id, (char *) &drm_format,
+                              (char *) &fb_format);
+          return FALSE;
+        }
+
+      onscreen_native->logged_scanout_reject = FALSE;
+      return TRUE;
     }
 
   if (gbm_bo_get_modifier (gbm_bo) == drm_modifier &&
@@ -2716,6 +2744,7 @@ meta_onscreen_native_direct_scanout (CoglOnscreen *onscreen,
 
   onscreen_native->pending_queue_swap_notify_frame_count =
     renderer_native->frame_counter;
+  onscreen_native->next_fb_is_scanout = TRUE;
   meta_onscreen_native_flip_crtcs (onscreen, kms_update);
   onscreen_native->next_flip_async = FALSE;
 

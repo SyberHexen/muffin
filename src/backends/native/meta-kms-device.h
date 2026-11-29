@@ -39,6 +39,8 @@ gboolean meta_kms_device_has_slow_cursor_updates (MetaKmsDevice *device);
 
 gboolean meta_kms_device_has_atomic_cursor (MetaKmsDevice *device);
 
+gboolean meta_kms_device_uses_atomic_mode_setting (MetaKmsDevice *device);
+
 gboolean meta_kms_device_get_cursor_size (MetaKmsDevice *device,
                                           uint64_t      *out_cursor_width,
                                           uint64_t      *out_cursor_height);

@@ -74,7 +74,7 @@ meta_crtc_kms_apply_transform (MetaCrtc               *crtc,
                                       hw_transform);
 }
 
-void
+MetaKmsPlaneAssignment *
 meta_crtc_kms_assign_primary_plane (MetaCrtc      *crtc,
                                     uint32_t       fb_id,
                                     MetaKmsUpdate *kms_update)
@@ -118,6 +118,8 @@ meta_crtc_kms_assign_primary_plane (MetaCrtc      *crtc,
                                                    dst_rect,
                                                    flags);
   meta_crtc_kms_apply_transform (crtc, plane_assignment);
+
+  return plane_assignment;
 }
 
 static GList *

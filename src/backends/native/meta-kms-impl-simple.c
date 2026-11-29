@@ -1257,6 +1257,7 @@ atomic_device_disable (AtomicDevice *adev,
   g_warning ("Atomic cursor updates disabled: %s failed: %s",
              what, g_strerror (-ret));
   adev->disabled = TRUE;
+  meta_kms_device_set_uses_atomic_mode_setting_in_impl (adev->device, FALSE);
   /* The cursor renderer then falls back to a software cursor */
   meta_kms_device_set_has_atomic_cursor_in_impl (adev->device, FALSE);
 }
@@ -1306,6 +1307,8 @@ get_atomic_device (MetaKmsImplSimple *impl_simple,
                                     "Using atomic mode setting on %s",
                  meta_kms_device_get_path (device));
       meta_kms_device_set_has_atomic_cursor_in_impl (device, TRUE);
+      meta_kms_device_set_uses_atomic_mode_setting_in_impl (device,
+                                                            !is_kms_legacy ());
     }
   g_hash_table_insert (impl_simple->atomic_devices, device, adev);
 
@@ -2445,9 +2448,38 @@ add_plane_assignment (AtomicCommit            *commit,
   if (meta_kms_plane_get_plane_type (plane_assignment->plane) !=
       META_KMS_PLANE_TYPE_CURSOR)
     {
+      gboolean color_added = FALSE;
+
       if (!commit->page_flip || commit->allow_modeset)
         commit->blocking = TRUE;
-      return add_primary_plane_assignment (commit, plane_assignment, error);
+      if (!add_primary_plane_assignment (commit, plane_assignment, error))
+        return FALSE;
+
+      /* The plane's color pipeline for what it shows: the view, or a
+       * client buffer scanned out through it or past it */
+      if (plane_assignment->fb_id &&
+          !meta_kms_crtc_add_plane_color (plane_assignment->crtc,
+                                          commit->adev->fd, commit->req,
+                                          commit->blobs,
+                                          plane_assignment->color,
+                                          &color_added, error))
+        return FALSE;
+
+      if (color_added)
+        {
+          ATOMIC_LOG (commit, " plane-color[crtc %u %s]",
+                      meta_kms_crtc_get_id (plane_assignment->crtc),
+                      plane_assignment->color == META_KMS_PLANE_COLOR_SCANOUT_PQ ?
+                      "scanout-pq" :
+                      plane_assignment->color == META_KMS_PLANE_COLOR_SCANOUT ?
+                      "scanout" : "composited");
+          commit->blocking = commit->blocking || !commit->page_flip;
+          if (!g_list_find (commit->color_crtcs, plane_assignment->crtc))
+            commit->color_crtcs = g_list_prepend (commit->color_crtcs,
+                                                  plane_assignment->crtc);
+        }
+
+      return TRUE;
     }
 
   if (meta_kms_plane_is_fake (plane_assignment->plane))
@@ -2757,7 +2789,9 @@ send_atomic_commit (MetaKmsImplSimple  *impl_simple,
       return FALSE;
     }
 
-  if (commit->log && (!commit->crtc || commit->blocking))
+  if (commit->log &&
+      (!commit->crtc || commit->blocking ||
+       strstr (commit->log->str, "plane-color")))
     g_message ("KMSATOMIC %s%s%s:%s",
                meta_kms_device_get_path (commit->adev->device),
                commit->allow_modeset ? " modeset" : "",
