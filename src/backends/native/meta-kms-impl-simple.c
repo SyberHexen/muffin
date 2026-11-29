@@ -918,6 +918,9 @@ update_sets_mode_of_crtc (MetaKmsUpdate *update,
   return FALSE;
 }
 
+static void atomic_crtc_flip_issued (MetaKmsImplSimple *impl_simple,
+                                     MetaKmsCrtc       *crtc);
+
 static gboolean
 process_page_flip (MetaKmsImpl    *impl,
                    MetaKmsUpdate  *update,
@@ -991,6 +994,9 @@ process_page_flip (MetaKmsImpl    *impl,
 
   if (ret != 0)
     meta_kms_page_flip_data_unref (page_flip_data);
+
+  if (ret == 0 || ret == -EBUSY)
+    atomic_crtc_flip_issued (impl_simple, crtc);
 
   if (ret == -EBUSY)
     {
@@ -1185,6 +1191,9 @@ typedef struct _AtomicCrtc
 
   uint32_t committed_fb_id;
   int64_t last_flip_us;
+  /* A page flip of the CRTC is in flight or waiting to be retried, since
+   * then; 0 if none */
+  int64_t flip_issued_us;
   guint source_id;
 } AtomicCrtc;
 
@@ -1464,6 +1473,10 @@ atomic_crtc_frame_us (MetaKmsImplSimple *impl_simple,
 static void schedule_atomic_cursor_commit (MetaKmsImplSimple *impl_simple,
                                            AtomicCrtc        *ac);
 
+static void schedule_atomic_cursor_commit_after (MetaKmsImplSimple *impl_simple,
+                                                 AtomicCrtc        *ac,
+                                                 guint              min_delay_ms);
+
 typedef struct
 {
   MetaKmsImplSimple *impl_simple;
@@ -1476,11 +1489,26 @@ atomic_cursor_commit_timeout (gpointer user_data)
   AtomicCommitData *data = user_data;
   AtomicCrtc *ac = data->ac;
   drmModeAtomicReq *req;
+  int64_t frame_us;
   int ret;
 
   ac->source_id = 0;
   if (!ac->dirty || ac->adev->disabled)
     return G_SOURCE_REMOVE;
+
+  /* A page flip in flight, or waiting to be retried, would be refused
+   * (EBUSY) behind this commit, and this one behind it: leave the cursor
+   * state to the flip (atomic_page_flip()), or to the commit sent once it
+   * is done (atomic_crtc_flipped()). Not for longer than a few frames, in
+   * case the flip is dropped. */
+  frame_us = atomic_crtc_frame_us (data->impl_simple, ac);
+  if (ac->flip_issued_us &&
+      g_get_monotonic_time () - ac->flip_issued_us < 4 * frame_us)
+    {
+      schedule_atomic_cursor_commit_after (data->impl_simple, ac,
+                                           (guint) (frame_us / 1000) + 1);
+      return G_SOURCE_REMOVE;
+    }
 
   req = drmModeAtomicAlloc ();
   if (!add_atomic_cursor_properties (ac, req))
@@ -1499,7 +1527,11 @@ atomic_cursor_commit_timeout (gpointer user_data)
     }
   else if (ret == -EBUSY)
     {
-      schedule_atomic_cursor_commit (data->impl_simple, ac);
+      /* The previous commit isn't done: try again a frame later, rather
+       * than at once over and over, which kept page flips of the CRTC
+       * refused for hundreds of milliseconds */
+      schedule_atomic_cursor_commit_after (data->impl_simple, ac,
+                                           (guint) (frame_us / 1000) + 1);
     }
   else if (ret == -EINVAL)
     {
@@ -1523,19 +1555,20 @@ atomic_cursor_commit_timeout (gpointer user_data)
  * flipping (or busy), giving the flips a chance to carry it.
  */
 static void
-schedule_atomic_cursor_commit (MetaKmsImplSimple *impl_simple,
-                               AtomicCrtc        *ac)
+schedule_atomic_cursor_commit_after (MetaKmsImplSimple *impl_simple,
+                                     AtomicCrtc        *ac,
+                                     guint              min_delay_ms)
 {
   int64_t frame_us = atomic_crtc_frame_us (impl_simple, ac);
   int64_t now_us = g_get_monotonic_time ();
-  guint delay_ms = 0;
+  guint delay_ms = min_delay_ms;
   AtomicCommitData *data;
 
   if (ac->source_id)
     return;
 
   if (ac->last_flip_us && now_us - ac->last_flip_us < 3 * frame_us)
-    delay_ms = (guint) (2 * frame_us / 1000);
+    delay_ms = MAX (delay_ms, (guint) (2 * frame_us / 1000));
 
   data = g_new0 (AtomicCommitData, 1);
   data->impl_simple = impl_simple;
@@ -1543,6 +1576,13 @@ schedule_atomic_cursor_commit (MetaKmsImplSimple *impl_simple,
   ac->source_id = g_timeout_add_full (G_PRIORITY_DEFAULT, delay_ms,
                                       atomic_cursor_commit_timeout,
                                       data, g_free);
+}
+
+static void
+schedule_atomic_cursor_commit (MetaKmsImplSimple *impl_simple,
+                               AtomicCrtc        *ac)
+{
+  schedule_atomic_cursor_commit_after (impl_simple, ac, 0);
 }
 
 /* The CRTC of 'device' with cursor state waiting to be sent, or NULL */
@@ -1612,6 +1652,23 @@ atomic_page_flip (MetaKmsImplSimple   *impl_simple,
   return -ENOTSUP;
 }
 
+/* A page flip of 'crtc' went out or waits to be retried: hold back
+ * cursor-only commits until it is done */
+static void
+atomic_crtc_flip_issued (MetaKmsImplSimple *impl_simple,
+                         MetaKmsCrtc       *crtc)
+{
+  AtomicDevice *adev = g_hash_table_lookup (impl_simple->atomic_devices,
+                                            meta_kms_crtc_get_device (crtc));
+  AtomicCrtc *ac;
+
+  if (!adev || adev->disabled)
+    return;
+  ac = g_hash_table_lookup (adev->crtcs, crtc);
+  if (ac)
+    ac->flip_issued_us = g_get_monotonic_time ();
+}
+
 static void
 atomic_crtc_flipped (MetaKmsImplSimple *impl_simple,
                      MetaKmsCrtc       *crtc)
@@ -1628,6 +1685,7 @@ atomic_crtc_flipped (MetaKmsImplSimple *impl_simple,
     return;
 
   ac->last_flip_us = g_get_monotonic_time ();
+  ac->flip_issued_us = 0;
   if (ac->dirty)
     schedule_atomic_cursor_commit (impl_simple, ac);
 }
