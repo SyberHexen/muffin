@@ -92,6 +92,14 @@ meta_kms_connector_get_device (MetaKmsConnector *connector)
   return connector->device;
 }
 
+/* The legacy DPMS property, which atomic commits don't take: they turn the
+ * connector's CRTC off and on instead */
+uint32_t
+meta_kms_connector_get_dpms_prop_id (MetaKmsConnector *connector)
+{
+  return connector->dpms_prop_id;
+}
+
 void
 meta_kms_connector_update_set_dpms_state (MetaKmsConnector *connector,
                                           MetaKmsUpdate    *update,

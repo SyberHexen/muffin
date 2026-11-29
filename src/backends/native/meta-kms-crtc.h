@@ -132,6 +132,29 @@ gboolean meta_kms_crtc_reprogram_bt2100_in_plane (MetaKmsCrtc  *crtc,
 void meta_kms_crtc_clear_bt2100_in_plane (MetaKmsCrtc *crtc,
                                           int          fd);
 
+gboolean meta_kms_crtc_add_color_state (MetaKmsCrtc       *crtc,
+                                        int                fd,
+                                        drmModeAtomicReq  *req,
+                                        GArray            *blobs,
+                                        int                size,
+                                        const uint16_t    *red,
+                                        const uint16_t    *green,
+                                        const uint16_t    *blue,
+                                        GError           **error);
+
+gboolean meta_kms_crtc_add_bt2100_in_plane_again (MetaKmsCrtc       *crtc,
+                                                  int                fd,
+                                                  drmModeAtomicReq  *req,
+                                                  GArray            *blobs,
+                                                  GError           **error);
+
+void meta_kms_crtc_color_state_committed (MetaKmsCrtc *crtc);
+
+void meta_kms_crtc_color_state_discarded (MetaKmsCrtc *crtc);
+
+void meta_kms_crtc_destroy_blobs (int     fd,
+                                  GArray *blobs);
+
 int meta_kms_crtc_get_idx (MetaKmsCrtc *crtc);
 
 #endif /* META_KMS_CRTC_H */
