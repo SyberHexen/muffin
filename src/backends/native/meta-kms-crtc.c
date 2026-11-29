@@ -31,6 +31,7 @@
 
 #include "backends/meta-color-transform.h"
 #include "backends/native/meta-kms-device-private.h"
+#include "backends/native/meta-kms-private.h"
 #include "backends/native/meta-kms-impl-device.h"
 #include "backends/native/meta-kms-plane.h"
 #include "backends/native/meta-kms-update.h"
@@ -406,15 +407,41 @@ meta_kms_crtc_supports_color_pipeline (MetaKmsCrtc *crtc)
  * Has the CRTC's color pipeline show SDR colors in the display's primaries
  * from the next gamma update on: see meta_kms_crtc_program_color_pipeline().
  */
+/* The color state is the impl context's: the main context changes and
+ * reads it in tasks (the KMS thread may be committing it meanwhile) */
+typedef struct
+{
+  MetaKmsCrtc *crtc;
+  const float *to_display;
+  MetaKmsPlane *plane;
+  float sdr_white;
+} ColorStateTask;
+
+static gpointer
+set_sdr_to_display_in_impl (MetaKmsImpl  *impl,
+                            gpointer      user_data,
+                            GError      **error)
+{
+  ColorStateTask *task = user_data;
+  MetaKmsCrtc *crtc = task->crtc;
+
+  crtc->color_pipeline.sdr_to_display = task->to_display != NULL;
+  crtc->color_pipeline.decided = TRUE;
+  if (task->to_display)
+    memcpy (crtc->color_pipeline.to_display, task->to_display,
+            sizeof (crtc->color_pipeline.to_display));
+
+  return GINT_TO_POINTER (TRUE);
+}
+
 void
 meta_kms_crtc_set_sdr_to_display (MetaKmsCrtc *crtc,
                                   const float  to_display[9])
 {
-  crtc->color_pipeline.sdr_to_display = to_display != NULL;
-  crtc->color_pipeline.decided = TRUE;
-  if (to_display)
-    memcpy (crtc->color_pipeline.to_display, to_display,
-            sizeof (crtc->color_pipeline.to_display));
+  ColorStateTask task = { .crtc = crtc, .to_display = to_display };
+
+  meta_kms_run_impl_task_sync (meta_kms_device_get_kms (crtc->device),
+                               set_sdr_to_display_in_impl, &task, NULL);
 }
 
 gboolean
@@ -423,10 +450,23 @@ meta_kms_crtc_has_sdr_to_display (MetaKmsCrtc *crtc)
   return crtc->color_pipeline.sdr_to_display;
 }
 
+static gpointer
+is_color_pipeline_programmed_in_impl (MetaKmsImpl  *impl,
+                                      gpointer      user_data,
+                                      GError      **error)
+{
+  MetaKmsCrtc *crtc = user_data;
+
+  return GINT_TO_POINTER (crtc->color_pipeline.programmed);
+}
+
 gboolean
 meta_kms_crtc_is_color_pipeline_programmed (MetaKmsCrtc *crtc)
 {
-  return crtc->color_pipeline.programmed;
+  return GPOINTER_TO_INT (
+    meta_kms_run_impl_task_sync (meta_kms_device_get_kms (crtc->device),
+                                 is_color_pipeline_programmed_in_impl,
+                                 crtc, NULL));
 }
 
 /* The same 2.2 power as the view's to-display conversion (see
@@ -877,19 +917,39 @@ static MetaKmsPlane * get_plane_with_bt2100_pipeline (MetaKmsCrtc *crtc,
  * encoding) to PQ from the next gamma update on, instead of the view: see
  * meta_kms_crtc_program_bt2100_in_plane().
  */
+static gpointer
+set_bt2100_in_plane_in_impl (MetaKmsImpl  *impl,
+                             gpointer      user_data,
+                             GError      **error)
+{
+  ColorStateTask *task = user_data;
+  MetaKmsCrtc *crtc = task->crtc;
+
+  if (task->plane != crtc->bt2100.plane)
+    crtc->bt2100.plane_color = META_KMS_PLANE_COLOR_COMPOSITED;
+
+  crtc->bt2100.plane = task->plane;
+  crtc->bt2100.sdr_white = task->sdr_white;
+  crtc->bt2100.decided = TRUE;
+
+  return GINT_TO_POINTER (TRUE);
+}
+
 void
 meta_kms_crtc_set_bt2100_in_plane (MetaKmsCrtc  *crtc,
                                    MetaKmsPlane *plane,
                                    float         sdr_white)
 {
+  ColorStateTask task = {
+    .crtc = crtc,
+    .plane = plane,
+    .sdr_white = sdr_white,
+  };
+
   g_return_if_fail (!plane || meta_kms_plane_get_bt2100_pipeline (plane));
 
-  if (plane != crtc->bt2100.plane)
-    crtc->bt2100.plane_color = META_KMS_PLANE_COLOR_COMPOSITED;
-
-  crtc->bt2100.plane = plane;
-  crtc->bt2100.sdr_white = sdr_white;
-  crtc->bt2100.decided = TRUE;
+  meta_kms_run_impl_task_sync (meta_kms_device_get_kms (crtc->device),
+                               set_bt2100_in_plane_in_impl, &task, NULL);
 }
 
 /**

@@ -40,6 +40,15 @@ int meta_kms_flush_callbacks (MetaKms *kms);
 
 void meta_kms_emit_resources_changed (MetaKms *kms);
 
+gboolean meta_kms_has_impl_thread (MetaKms *kms);
+
+void meta_kms_inhibit_realtime_in_impl (MetaKms *kms);
+
+void meta_kms_uninhibit_realtime_in_impl (MetaKms *kms);
+
+gboolean meta_kms_wait_for_callbacks (MetaKms *kms,
+                                      int64_t  timeout_us);
+
 gpointer meta_kms_run_impl_task_sync (MetaKms              *kms,
                                       MetaKmsImplTaskFunc   func,
                                       gpointer              user_data,

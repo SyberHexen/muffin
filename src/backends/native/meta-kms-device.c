@@ -55,6 +55,12 @@ struct _MetaKmsDevice
 
 G_DEFINE_TYPE (MetaKmsDevice, meta_kms_device, G_TYPE_OBJECT);
 
+MetaKms *
+meta_kms_device_get_kms (MetaKmsDevice *device)
+{
+  return device->kms;
+}
+
 MetaKmsImplDevice *
 meta_kms_device_get_impl_device (MetaKmsDevice *device)
 {
@@ -248,6 +254,15 @@ meta_kms_device_dispatch_sync (MetaKmsDevice  *device,
   if (callback_count > 0)
     return TRUE;
 
+  /* The impl thread handles the device's events as they come: wait for
+   * what it makes of them (reading them here could wait for one it has
+   * handled already) */
+  if (meta_kms_has_impl_thread (device->kms))
+    {
+      meta_kms_wait_for_callbacks (device->kms, G_USEC_PER_SEC);
+      return meta_kms_flush_callbacks (device->kms);
+    }
+
   if (!meta_kms_run_impl_task_sync (device->kms,
                                     dispatch_in_impl,
                                     device->impl_device,
@@ -293,7 +308,10 @@ create_impl_device_in_impl (MetaKmsImpl  *impl,
   CreateImplDeviceData *data = user_data;
   MetaKmsImplDevice *impl_device;
 
+  /* Probing the device and its connectors (EDIDs) can take long */
+  meta_kms_inhibit_realtime_in_impl (meta_kms_impl_get_kms (impl));
   impl_device = meta_kms_impl_device_new (data->device, impl, data->fd, error);
+  meta_kms_uninhibit_realtime_in_impl (meta_kms_impl_get_kms (impl));
   if (!impl_device)
     return FALSE;
 
