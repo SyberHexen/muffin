@@ -731,6 +731,54 @@ drm_format_to_scanout_format (uint32_t drm_format)
   return opaque_format != DRM_FORMAT_INVALID ? opaque_format : drm_format;
 }
 
+/*
+ * Whether @drm_format is a YCbCr one. Scanned out, the plane would convert
+ * it to RGB with its own defaults (KMS COLOR_ENCODING and COLOR_RANGE),
+ * not the coefficients and range the client gave (wp_color_representation_v1)
+ * or the conversion composited buffers get: such buffers are composited.
+ */
+static gboolean
+is_yuv_format (uint32_t drm_format)
+{
+  switch (drm_format)
+    {
+    case DRM_FORMAT_NV12:
+    case DRM_FORMAT_NV21:
+    case DRM_FORMAT_NV16:
+    case DRM_FORMAT_NV61:
+    case DRM_FORMAT_NV24:
+    case DRM_FORMAT_NV42:
+    case DRM_FORMAT_P010:
+    case DRM_FORMAT_P012:
+    case DRM_FORMAT_P016:
+    case DRM_FORMAT_P210:
+    case DRM_FORMAT_YUV420:
+    case DRM_FORMAT_YVU420:
+    case DRM_FORMAT_YUV422:
+    case DRM_FORMAT_YVU422:
+    case DRM_FORMAT_YUV444:
+    case DRM_FORMAT_YVU444:
+    case DRM_FORMAT_YUYV:
+    case DRM_FORMAT_YVYU:
+    case DRM_FORMAT_UYVY:
+    case DRM_FORMAT_VYUY:
+    case DRM_FORMAT_AYUV:
+    case DRM_FORMAT_XYUV8888:
+    case DRM_FORMAT_Y210:
+    case DRM_FORMAT_Y212:
+    case DRM_FORMAT_Y216:
+    case DRM_FORMAT_Y410:
+    case DRM_FORMAT_Y412:
+    case DRM_FORMAT_Y416:
+    case DRM_FORMAT_XVYU2101010:
+    case DRM_FORMAT_XVYU12_16161616:
+    case DRM_FORMAT_XVYU16161616:
+      return TRUE;
+    default:
+      return FALSE;
+    }
+}
+
 static struct gbm_bo *
 import_scanout_gbm_bo (MetaWaylandDmaBufBuffer *dma_buf,
                        MetaGpuKms              *gpu_kms,
@@ -815,6 +863,9 @@ meta_wayland_dma_buf_try_acquire_scanout (MetaWaylandDmaBufBuffer *dma_buf,
       if (dma_buf->fds[n_planes] < 0)
         break;
     }
+
+  if (is_yuv_format (dma_buf->drm_format))
+    return NULL;
 
   drm_format = drm_format_to_scanout_format (dma_buf->drm_format);
   drm_modifier = dma_buf->drm_modifier;
@@ -1376,6 +1427,9 @@ scanout_tranche_accepts_format (MetaCrtc                *crtc,
                                 MetaWaylandDmaBufFormat *format)
 {
   uint32_t scanout_format = drm_format_to_scanout_format (format->drm_format);
+
+  if (is_yuv_format (format->drm_format))
+    return FALSE;
 
   if (format->drm_modifier == DRM_FORMAT_MOD_INVALID)
     return scanout_format == onscreen_format &&
