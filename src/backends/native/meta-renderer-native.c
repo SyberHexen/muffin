@@ -3052,7 +3052,12 @@ meta_renderer_native_create_surface_gbm (CoglOnscreen        *onscreen,
                      deep_formats[i] == GBM_FORMAT_XRGB2101010 ?
                      "10-bit" : "half float",
                      onscreen_native->output->name);
-          onscreen_native->full_redraws = TRUE;
+          /* Only half float buffers lose their contents outside the
+           * repainted region (NVIDIA, copied by the secondary GPU); 10-bit
+           * buffers keep partial redraws, which matter on HDR outputs,
+           * where every repainted pixel is composited at half float. */
+          onscreen_native->full_redraws =
+            deep_formats[i] != GBM_FORMAT_XRGB2101010;
           return TRUE;
         }
 
