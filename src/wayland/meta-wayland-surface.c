@@ -25,7 +25,11 @@
 #include "wayland/meta-wayland-surface.h"
 
 #include <gobject/gvaluecollector.h>
+#include <glib-unix.h>
+#include <linux/dma-buf.h>
 #include <math.h>
+#include <poll.h>
+#include <unistd.h>
 #include <wayland-server.h>
 
 #include "backends/meta-cursor-tracker-private.h"
@@ -497,6 +501,9 @@ meta_wayland_surface_state_set_default (MetaWaylandSurfaceState *state)
   state->fifo_set_barrier = FALSE;
   state->fifo_wait_barrier = FALSE;
 
+  state->buffer_fence_fd = -1;
+  state->buffer_ready = FALSE;
+
   state->has_target_time = FALSE;
   state->target_time_us = 0;
 
@@ -537,6 +544,10 @@ meta_wayland_surface_state_clear (MetaWaylandSurfaceState *state)
   if (state->buffer)
     g_clear_signal_handler (&state->buffer_destroy_handler_id, state->buffer);
 
+  if (state->buffer_fence_fd >= 0)
+    close (state->buffer_fence_fd);
+  state->buffer_fence_fd = -1;
+
   wl_list_for_each_safe (cb, next, &state->frame_callback_list, link)
     wl_resource_destroy (cb->resource);
 
@@ -571,6 +582,12 @@ meta_wayland_surface_state_merge_into (MetaWaylandSurfaceState *from,
 
       to->newly_attached = TRUE;
       to->buffer = from->buffer;
+
+      if (to->buffer_fence_fd >= 0)
+        close (to->buffer_fence_fd);
+      to->buffer_fence_fd = from->buffer_fence_fd;
+      from->buffer_fence_fd = -1;
+      to->buffer_ready = from->buffer_ready;
     }
 
   to->dx = from->dx;
@@ -1076,6 +1093,113 @@ surface_takes_update_constraints (MetaWaylandSurface *surface)
          clutter_actor_peek_stage_views (CLUTTER_ACTOR (actor));
 }
 
+typedef struct
+{
+  MetaWaylandSurface *surface;
+  int fd;
+} BufferFenceWait;
+
+static void
+buffer_fence_wait_free (gpointer user_data)
+{
+  BufferFenceWait *wait = user_data;
+
+  close (wait->fd);
+  g_free (wait);
+}
+
+static gboolean
+buffer_fence_signaled (int          fd,
+                       GIOCondition condition,
+                       gpointer     user_data)
+{
+  BufferFenceWait *wait = user_data;
+  MetaWaylandSurface *surface = wait->surface;
+
+  g_clear_pointer (&surface->buffer_fence_source, g_source_unref);
+  meta_wayland_surface_process_queued_updates (surface);
+
+  return G_SOURCE_REMOVE;
+}
+
+static void
+clear_buffer_fence_wait (MetaWaylandSurface *surface)
+{
+  if (!surface->buffer_fence_source)
+    return;
+
+  g_source_destroy (surface->buffer_fence_source);
+  g_clear_pointer (&surface->buffer_fence_source, g_source_unref);
+}
+
+/* Wakes the surface's queued updates once @fence_fd signals */
+static void
+wait_for_buffer_fence (MetaWaylandSurface *surface,
+                       int                 fence_fd)
+{
+  BufferFenceWait *wait;
+  GSource *source;
+  int fd;
+
+  clear_buffer_fence_wait (surface);
+
+  fd = dup (fence_fd);
+  if (fd < 0)
+    return;
+
+  wait = g_new0 (BufferFenceWait, 1);
+  wait->surface = surface;
+  wait->fd = fd;
+
+  source = g_unix_fd_source_new (fd, G_IO_IN);
+  g_source_set_priority (source, G_PRIORITY_HIGH);
+  g_source_set_callback (source, G_SOURCE_FUNC (buffer_fence_signaled),
+                         wait, buffer_fence_wait_free);
+  g_source_attach (source, NULL);
+  surface->buffer_fence_source = source;
+}
+
+/* Whether the dma-buf a content update attaches has been written: drawn
+ * from before, it would hold back the frame it's drawn in (or, scanned
+ * out, the page flip) until the client's GPU is done with it, and so the
+ * whole monitor. Other buffers are copied when attached, or ready. */
+static gboolean
+update_buffer_is_ready (MetaWaylandSurface      *surface,
+                        MetaWaylandSurfaceState *state)
+{
+  MetaWaylandBuffer *buffer = state->buffer;
+  struct pollfd fence = { .events = POLLIN };
+
+  if (state->buffer_ready || !state->newly_attached || !buffer ||
+      buffer->type != META_WAYLAND_BUFFER_TYPE_DMA_BUF ||
+      !buffer->dma_buf.dma_buf)
+    return TRUE;
+
+  if (state->buffer_fence_fd < 0)
+    {
+      state->buffer_fence_fd =
+        meta_wayland_dma_buf_export_sync_file (buffer->dma_buf.dma_buf,
+                                               DMA_BUF_SYNC_READ);
+      if (state->buffer_fence_fd < 0)
+        {
+          state->buffer_ready = TRUE;
+          return TRUE;
+        }
+    }
+
+  fence.fd = state->buffer_fence_fd;
+  if (poll (&fence, 1, 0) != 0)
+    {
+      close (state->buffer_fence_fd);
+      state->buffer_fence_fd = -1;
+      state->buffer_ready = TRUE;
+      return TRUE;
+    }
+
+  wait_for_buffer_fence (surface, state->buffer_fence_fd);
+  return FALSE;
+}
+
 /* Whether a content update can be applied now; if not, @wake_up_us is
  * lowered to when it should be checked again, if that's known */
 static gboolean
@@ -1094,6 +1218,9 @@ update_is_ready (MetaWaylandSurface      *surface,
   if (state->has_target_time &&
       !meta_wayland_commit_timing_is_ready (surface, state->target_time_us,
                                             now_us, wake_up_us))
+    return FALSE;
+
+  if (!update_buffer_is_ready (surface, state))
     return FALSE;
 
   return TRUE;
@@ -1148,6 +1275,7 @@ clear_queued_updates (MetaWaylandSurface *surface)
   MetaWaylandCompositor *compositor = surface->compositor;
 
   g_queue_clear_full (&surface->queued_updates, g_object_unref);
+  clear_buffer_fence_wait (surface);
   compositor->queued_update_surfaces =
     g_list_remove (compositor->queued_update_surfaces, surface);
 
@@ -1200,6 +1328,7 @@ meta_wayland_surface_process_queued_updates (MetaWaylandSurface *surface)
         g_list_remove (compositor->queued_update_surfaces, surface);
       if (surface->queued_updates_source)
         g_source_set_ready_time (surface->queued_updates_source, -1);
+      clear_buffer_fence_wait (surface);
     }
 
   g_object_unref (surface);

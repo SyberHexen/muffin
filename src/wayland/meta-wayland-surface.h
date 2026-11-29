@@ -112,6 +112,11 @@ struct _MetaWaylandSurfaceState
   gboolean fifo_set_barrier;
   gboolean fifo_wait_barrier;
 
+  /* The attached dma-buf's writes: a sync_file not signaled yet (-1 if
+   * not looked at, or none), or whether they're done */
+  int buffer_fence_fd;
+  gboolean buffer_ready;
+
   /* wp_commit_timer_v1: when to show the update, monotonic clock */
   gboolean has_target_time;
   int64_t target_time_us;
@@ -250,6 +255,8 @@ struct _MetaWaylandSurface
   /* When the oldest one started waiting */
   int64_t queued_since_us;
   GSource *queued_updates_source;
+  /* Waits for the buffer of the oldest one to be written */
+  GSource *buffer_fence_source;
 
   /* wp_presentation */
   struct {
