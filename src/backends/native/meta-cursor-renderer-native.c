@@ -44,6 +44,7 @@
 #include "backends/native/meta-kms-device.h"
 #include "backends/native/meta-kms-update.h"
 #include "backends/native/meta-kms.h"
+#include "backends/native/meta-output-kms.h"
 #include "backends/native/meta-renderer-native.h"
 #include "core/boxes-private.h"
 #include "meta/boxes.h"
@@ -126,6 +127,8 @@ typedef struct _MetaCursorNativeGpuState
   /* The SDR white each buffer was converted to PQ for (an HDR output), 0
    * for an SDR buffer, -1 for one that cannot be converted */
   float pq_sdr_whites[HW_CURSOR_BUFFER_COUNT];
+  /* And the gamma ramp (see get_output_pq_ramp_hash()), 0 if none */
+  uint32_t pq_ramp_hashes[HW_CURSOR_BUFFER_COUNT];
 } MetaCursorNativeGpuState;
 
 typedef struct _MetaCursorNativePrivate
@@ -243,7 +246,8 @@ set_pending_cursor_sprite_gbm_bo (MetaCursorSprite *cursor_sprite,
                                   struct gbm_bo    *bo,
                                   int               width,
                                   int               height,
-                                  float             pq_sdr_white)
+                                  float             pq_sdr_white,
+                                  uint32_t          pq_ramp_hash)
 {
   MetaCursorNativePrivate *cursor_priv;
   MetaCursorNativeGpuState *cursor_gpu_state;
@@ -257,6 +261,7 @@ set_pending_cursor_sprite_gbm_bo (MetaCursorSprite *cursor_sprite,
   cursor_gpu_state->widths[pending_bo] = width;
   cursor_gpu_state->heights[pending_bo] = height;
   cursor_gpu_state->pq_sdr_whites[pending_bo] = pq_sdr_white;
+  cursor_gpu_state->pq_ramp_hashes[pending_bo] = pq_ramp_hash;
   cursor_gpu_state->pending_bo_state = META_CURSOR_GBM_BO_STATE_SET;
 }
 
@@ -270,15 +275,69 @@ get_current_cursor_sprite_gbm_bo_index (MetaCursorNativeGpuState *cursor_gpu_sta
   return cursor_gpu_state->active_bo;
 }
 
+/* The gamma ramp an output in the BT.2100 color mode shows its view
+ * through (Night Light, color correction): the plane's color pipeline or
+ * the view's shader applies it before the cursor plane is blended, so the
+ * cursor image is converted with it too. FALSE if neutral. */
+static gboolean
+get_output_pq_ramp (MetaOutput  *output,
+                    int         *size,
+                    uint16_t   **red,
+                    uint16_t   **green,
+                    uint16_t   **blue)
+{
+  if (!meta_output_kms_get_gamma (output, size, red, green, blue))
+    return FALSE;
+
+  if (*size > 1 &&
+      !meta_color_transform_is_ramp_neutral (*size, *red, *green, *blue))
+    return TRUE;
+
+  g_clear_pointer (red, g_free);
+  g_clear_pointer (green, g_free);
+  g_clear_pointer (blue, g_free);
+  return FALSE;
+}
+
+/* Tells @output's ramp apart from others: 0 for none */
+static uint32_t
+get_output_pq_ramp_hash (MetaOutput *output)
+{
+  g_autofree uint16_t *red = NULL;
+  g_autofree uint16_t *green = NULL;
+  g_autofree uint16_t *blue = NULL;
+  const uint16_t *ramps[3];
+  uint32_t hash = 2166136261u;
+  int size, c, i;
+
+  if (!get_output_pq_ramp (output, &size, &red, &green, &blue))
+    return 0;
+
+  ramps[0] = red;
+  ramps[1] = green;
+  ramps[2] = blue;
+  for (c = 0; c < 3; c++)
+    for (i = 0; i < size; i++)
+      hash = (hash ^ ramps[c][i]) * 16777619u;
+
+  return hash | 1;
+}
+
 /* The SDR white to convert the GPU's cursor buffers to PQ for: the one of
- * its outputs in the BT.2100 color mode, if all of its lit outputs are, as
- * they share the buffer; else 0 (no conversion, the compositor draws the
- * cursor over BT.2100 outputs) */
+ * its outputs in the BT.2100 color mode, if all of its lit outputs are and
+ * show their views alike (SDR white and gamma ramp, returned in
+ * @ramp_output), as they share the buffer; else 0 (no conversion, the
+ * compositor draws the cursor over BT.2100 outputs) */
 static float
-get_gpu_cursor_pq_sdr_white (MetaGpuKms *gpu_kms)
+get_gpu_cursor_pq_conversion (MetaGpuKms  *gpu_kms,
+                              MetaOutput **ramp_output)
 {
   float sdr_white = 0;
+  uint32_t ramp_hash = 0;
   GList *l;
+
+  if (ramp_output)
+    *ramp_output = NULL;
 
   for (l = meta_gpu_get_outputs (META_GPU (gpu_kms)); l; l = l->next)
     {
@@ -291,14 +350,39 @@ get_gpu_cursor_pq_sdr_white (MetaGpuKms *gpu_kms)
         return 0;
 
       if (sdr_white > 0 &&
-          !G_APPROX_VALUE (sdr_white, meta_output_get_sdr_white_level (output),
-                           0.5f))
+          (!G_APPROX_VALUE (sdr_white, meta_output_get_sdr_white_level (output),
+                            0.5f) ||
+           get_output_pq_ramp_hash (output) != ramp_hash))
         return 0;
 
+      if (sdr_white == 0)
+        {
+          ramp_hash = get_output_pq_ramp_hash (output);
+          if (ramp_output)
+            *ramp_output = output;
+        }
       sdr_white = meta_output_get_sdr_white_level (output);
     }
 
   return sdr_white;
+}
+
+static float
+get_gpu_cursor_pq_sdr_white (MetaGpuKms *gpu_kms)
+{
+  return get_gpu_cursor_pq_conversion (gpu_kms, NULL);
+}
+
+/* The gamma ramp hash the GPU's cursor buffers are to be converted with */
+static uint32_t
+get_gpu_cursor_pq_ramp_hash (MetaGpuKms *gpu_kms)
+{
+  MetaOutput *ramp_output;
+
+  if (get_gpu_cursor_pq_conversion (gpu_kms, &ramp_output) <= 0 || !ramp_output)
+    return 0;
+
+  return get_output_pq_ramp_hash (ramp_output);
 }
 
 static void
@@ -1035,7 +1119,10 @@ cursor_over_unconverted_bt2100_output (MetaCursorRenderer *renderer,
           pq_sdr_white = cursor_gpu_state->pq_sdr_whites[
             get_current_cursor_sprite_gbm_bo_index (cursor_gpu_state)];
           if (!G_APPROX_VALUE (pq_sdr_white,
-                               meta_output_get_sdr_white_level (output), 0.5f))
+                               meta_output_get_sdr_white_level (output), 0.5f) ||
+              cursor_gpu_state->pq_ramp_hashes[
+                get_current_cursor_sprite_gbm_bo_index (cursor_gpu_state)] !=
+              get_output_pq_ramp_hash (output))
             return TRUE;
         }
     }
@@ -1484,6 +1571,8 @@ load_cursor_sprite_gbm_buffer_for_gpu (MetaCursorRendererNative *native,
       struct gbm_bo *bo;
       uint8_t buf[4 * bo_width * bo_height];
       float pq_sdr_white;
+      uint32_t pq_ramp_hash = 0;
+      MetaOutput *ramp_output = NULL;
       uint i;
 
       bo = gbm_bo_create (gbm_device, bo_width, bo_height,
@@ -1501,10 +1590,25 @@ load_cursor_sprite_gbm_buffer_for_gpu (MetaCursorRendererNative *native,
       /* For a GPU whose outputs are in the BT.2100 color mode, in the
        * encoding they take, as the composited views are converted */
       pq_sdr_white = gbm_format == GBM_FORMAT_ARGB8888 ?
-        get_gpu_cursor_pq_sdr_white (gpu_kms) : 0;
+        get_gpu_cursor_pq_conversion (gpu_kms, &ramp_output) : 0;
       if (pq_sdr_white > 0)
-        meta_color_transform_encode_sdr_pixels_pq (buf, width, height,
-                                                   4 * bo_width, pq_sdr_white);
+        {
+          g_autofree uint16_t *red = NULL;
+          g_autofree uint16_t *green = NULL;
+          g_autofree uint16_t *blue = NULL;
+          int ramp_size = 0;
+
+          if (ramp_output &&
+              get_output_pq_ramp (ramp_output, &ramp_size, &red, &green, &blue))
+            pq_ramp_hash = get_output_pq_ramp_hash (ramp_output);
+          else
+            ramp_size = 0;
+
+          meta_color_transform_encode_sdr_pixels_pq (buf, width, height,
+                                                     4 * bo_width, pq_sdr_white,
+                                                     ramp_size,
+                                                     red, green, blue);
+        }
 
       if (gbm_bo_write (bo, buf, bo_width * bo_height * 4) != 0)
         {
@@ -1515,7 +1619,8 @@ load_cursor_sprite_gbm_buffer_for_gpu (MetaCursorRendererNative *native,
         }
 
       set_pending_cursor_sprite_gbm_bo (cursor_sprite, gpu_kms, bo,
-                                        bo_width, bo_height, pq_sdr_white);
+                                        bo_width, bo_height, pq_sdr_white,
+                                        pq_ramp_hash);
     }
   else
     {
@@ -1543,12 +1648,15 @@ is_cursor_hw_state_valid (MetaCursorSprite *cursor_sprite,
     case META_CURSOR_GBM_BO_STATE_SET:
     case META_CURSOR_GBM_BO_STATE_NONE:
       /* Converted for other outputs (an output switched between SDR and
-       * HDR, or its SDR white changed): load it again */
+       * HDR, its SDR white or its gamma ramp changed): load it again */
       if (cursor_gpu_state->pq_sdr_whites[
             get_current_cursor_sprite_gbm_bo_index (cursor_gpu_state)] >= 0 &&
-          !G_APPROX_VALUE (cursor_gpu_state->pq_sdr_whites[
-                             get_current_cursor_sprite_gbm_bo_index (cursor_gpu_state)],
-                           get_gpu_cursor_pq_sdr_white (gpu_kms), 0.5f))
+          (!G_APPROX_VALUE (cursor_gpu_state->pq_sdr_whites[
+                              get_current_cursor_sprite_gbm_bo_index (cursor_gpu_state)],
+                            get_gpu_cursor_pq_sdr_white (gpu_kms), 0.5f) ||
+           cursor_gpu_state->pq_ramp_hashes[
+             get_current_cursor_sprite_gbm_bo_index (cursor_gpu_state)] !=
+           get_gpu_cursor_pq_ramp_hash (gpu_kms)))
         {
           guint pending_bo =
             get_pending_cursor_sprite_gbm_bo_index (cursor_gpu_state);
@@ -1847,7 +1955,7 @@ realize_cursor_sprite_from_wl_buffer_for_gpu (MetaCursorRenderer      *renderer,
       /* Not converted (the pixels are in GPU memory): over BT.2100 outputs
        * the compositor draws this cursor */
       set_pending_cursor_sprite_gbm_bo (cursor_sprite, gpu_kms, bo,
-                                        width, height, -1);
+                                        width, height, -1, 0);
     }
 }
 #endif

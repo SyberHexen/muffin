@@ -103,10 +103,14 @@ void meta_color_transform_set_lut (CoglPipeline         *pipeline,
                                    const unsigned short *green,
                                    const unsigned short *blue);
 
-void meta_color_transform_encode_sdr_pixels_pq (uint8_t *pixels,
-                                                int      width,
-                                                int      height,
-                                                int      rowstride,
-                                                float    sdr_white);
+void meta_color_transform_encode_sdr_pixels_pq (uint8_t        *pixels,
+                                                int             width,
+                                                int             height,
+                                                int             rowstride,
+                                                float           sdr_white,
+                                                int             ramp_size,
+                                                const uint16_t *red,
+                                                const uint16_t *green,
+                                                const uint16_t *blue);
 
 #endif /* META_COLOR_TRANSFORM_H */
