@@ -64,6 +64,8 @@
 #ifdef HAVE_NATIVE_BACKEND
 #include <xf86drm.h>
 #include "backends/native/meta-crtc-kms.h"
+#include "backends/native/meta-kms-crtc.h"
+#include "backends/native/meta-kms-device.h"
 #include "backends/native/meta-drm-buffer-gbm.h"
 #include "backends/native/meta-gpu-kms.h"
 #include "backends/native/meta-renderer-native.h"
@@ -1341,28 +1343,53 @@ find_scanout_tranche_func (gconstpointer a,
 
 /*
  * A scanned-out client buffer replaces the composited framebuffer on the
- * primary plane, so it can only be offered here if KMS would see the format
- * that framebuffer already has — anything else is rejected at flip time, and
- * advertising it would only push clients into scanout allocations (giving up
- * compression on some drivers) for a scanout they can never get.
+ * primary plane, so it can only be offered here if the flip would take it
+ * (see meta_onscreen_native_is_buffer_scanout_compatible()) — anything
+ * else is rejected at flip time, and advertising it would only push clients
+ * into scanout allocations (giving up compression on some drivers) for a
+ * scanout they can never get.
  *
- * On top of that the plane has to accept the pairing: implicit-modifier
- * buffers need only the format, explicit ones must appear in IN_FORMATS.
+ * - An implicit-modifier buffer has to be in the format of the framebuffer
+ *   composited for the CRTC, which the plane takes.
+ * - An explicit one has to be a pairing the plane lists (IN_FORMATS), and
+ *   in the composited framebuffer's format unless the device commits
+ *   atomically: an atomic commit changes the plane's format with the
+ *   buffer (to the 10-bit or half float formats of HDR content, say).
  */
 static gboolean
 scanout_tranche_accepts_format (MetaCrtc                *crtc,
+                                uint32_t                 onscreen_format,
+                                gboolean                 atomic,
                                 MetaWaylandDmaBufFormat *format)
 {
   uint32_t scanout_format = drm_format_to_scanout_format (format->drm_format);
 
-  if (scanout_format != meta_renderer_native_get_onscreen_drm_format ())
-    return FALSE;
-
   if (format->drm_modifier == DRM_FORMAT_MOD_INVALID)
-    return meta_crtc_kms_supports_format (crtc, scanout_format);
+    return scanout_format == onscreen_format &&
+           meta_crtc_kms_supports_format (crtc, scanout_format);
+
+  if (!atomic && scanout_format != onscreen_format)
+    return FALSE;
 
   return meta_crtc_kms_supports_modifier (crtc, scanout_format,
                                           format->drm_modifier);
+}
+
+static void
+get_crtc_scanout_constraints (MetaCrtc *crtc,
+                              uint32_t *onscreen_format,
+                              gboolean *atomic)
+{
+  MetaBackend *backend = meta_get_backend ();
+  MetaRenderer *renderer = meta_backend_get_renderer (backend);
+  MetaKmsCrtc *kms_crtc = meta_crtc_kms_get_kms_crtc (crtc);
+
+  *onscreen_format = META_IS_RENDERER_NATIVE (renderer) ?
+    meta_renderer_native_get_crtc_onscreen_drm_format (
+      META_RENDERER_NATIVE (renderer), crtc) :
+    meta_renderer_native_get_onscreen_drm_format ();
+  *atomic = meta_kms_device_uses_atomic_mode_setting (
+    meta_kms_crtc_get_device (kms_crtc));
 }
 
 static void
@@ -1375,8 +1402,12 @@ ensure_scanout_tranche (MetaWaylandDmaBufSurfaceFeedback *surface_feedback,
   GList *el;
   unsigned int i;
   g_autoptr (GArray) formats = NULL;
+  uint32_t onscreen_format;
+  gboolean atomic;
 
   g_return_if_fail (META_IS_GPU_KMS (crtc->gpu));
+
+  get_crtc_scanout_constraints (crtc, &onscreen_format, &atomic);
 
   el = g_list_find_custom (feedback->tranches, NULL, find_scanout_tranche_func);
   if (el)
@@ -1398,7 +1429,8 @@ ensure_scanout_tranche (MetaWaylandDmaBufSurfaceFeedback *surface_feedback,
                        MetaWaylandDmaBufFormat,
                        i);
 
-      if (!scanout_tranche_accepts_format (crtc, &format))
+      if (!scanout_tranche_accepts_format (crtc, onscreen_format, atomic,
+                                           &format))
         continue;
 
       g_array_append_val (formats, format);
@@ -1468,6 +1500,10 @@ log_scanout_capabilities (MetaWaylandDmaBufManager *dma_buf_manager)
           MetaCrtc *crtc = k->data;
           unsigned int n_explicit = 0;
           unsigned int n_implicit = 0;
+          uint32_t onscreen_format;
+          gboolean atomic;
+
+          get_crtc_scanout_constraints (crtc, &onscreen_format, &atomic);
 
           for (i = 0; i < dma_buf_manager->formats->len; i++)
             {
@@ -1476,7 +1512,8 @@ log_scanout_capabilities (MetaWaylandDmaBufManager *dma_buf_manager)
                                 MetaWaylandDmaBufFormat,
                                 i);
 
-              if (!scanout_tranche_accepts_format (crtc, format))
+              if (!scanout_tranche_accepts_format (crtc, onscreen_format,
+                                                   atomic, format))
                 continue;
 
               if (format->drm_modifier == DRM_FORMAT_MOD_INVALID)
