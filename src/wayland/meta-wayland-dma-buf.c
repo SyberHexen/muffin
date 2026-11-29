@@ -364,6 +364,17 @@ set_yuv_conversion (CoglPipeline *pipeline,
  * 10 bits. The RGB texture holds the video's own encoding (gamma, PQ or
  * HLG), which the surface's color state then describes as for any RGB
  * buffer. */
+/* Whether the half-float conversion target can be the opaque XBGR format,
+ * which only Cogl's GL driver allocates */
+static gboolean
+yuv_target_can_be_opaque_fp16 (CoglContext *cogl_context)
+{
+  CoglRenderer *renderer = cogl_display_get_renderer (cogl_context_get_display (cogl_context));
+  CoglDriver driver = cogl_renderer_get_driver (renderer);
+
+  return driver == COGL_DRIVER_GL || driver == COGL_DRIVER_GL3;
+}
+
 static gboolean
 realize_yuv_texture (MetaWaylandBuffer  *buffer,
                      GError            **error)
@@ -430,11 +441,17 @@ realize_yuv_texture (MetaWaylandBuffer  *buffer,
     cogl_texture_2d_new_with_format (cogl_context,
                                      dma_buf->width, dma_buf->height,
                                      dma_buf->drm_format == DRM_FORMAT_P010 ?
-                                     COGL_PIXEL_FORMAT_RGBA_FP_16161616_PRE :
+                                     (yuv_target_can_be_opaque_fp16 (cogl_context) ?
+                                      COGL_PIXEL_FORMAT_XBGR_FP_16161616 :
+                                      COGL_PIXEL_FORMAT_RGBA_FP_16161616_PRE) :
                                      COGL_PIXEL_FORMAT_RGBA_8888_PRE);
-  /* Video is opaque */
-  cogl_texture_set_components (COGL_TEXTURE (rgb_texture),
-                               COGL_TEXTURE_COMPONENTS_RGB);
+  /* Video is opaque (an opaque half-float format keeps P010's depth:
+   * Cogl makes an opaque texture of one with alpha 8-bit RGB). Only GL has
+   * the opaque one: on GLES a P010 target stays RGBA, and composited. */
+  if (dma_buf->drm_format != DRM_FORMAT_P010 ||
+      yuv_target_can_be_opaque_fp16 (cogl_context))
+    cogl_texture_set_components (COGL_TEXTURE (rgb_texture),
+                                 COGL_TEXTURE_COMPONENTS_RGB);
   if (!cogl_texture_allocate (COGL_TEXTURE (rgb_texture), error))
     {
       cogl_object_unref (rgb_texture);
@@ -581,7 +598,7 @@ meta_wayland_dma_buf_realize_texture (MetaWaylandBuffer  *buffer,
       cogl_format = COGL_PIXEL_FORMAT_ARGB_8888_PRE;
       break;
     case DRM_FORMAT_XRGB2101010:
-      cogl_format = COGL_PIXEL_FORMAT_ARGB_2101010;
+      cogl_format = COGL_PIXEL_FORMAT_XRGB_2101010;
       break;
     case DRM_FORMAT_ABGR8888:
       cogl_format = COGL_PIXEL_FORMAT_ABGR_8888_PRE;
@@ -590,7 +607,7 @@ meta_wayland_dma_buf_realize_texture (MetaWaylandBuffer  *buffer,
       cogl_format = COGL_PIXEL_FORMAT_ARGB_2101010_PRE;
       break;
     case DRM_FORMAT_XBGR2101010:
-      cogl_format = COGL_PIXEL_FORMAT_ABGR_2101010;
+      cogl_format = COGL_PIXEL_FORMAT_XBGR_2101010;
       break;
     case DRM_FORMAT_ABGR2101010:
       cogl_format = COGL_PIXEL_FORMAT_ABGR_2101010_PRE;
@@ -599,10 +616,14 @@ meta_wayland_dma_buf_realize_texture (MetaWaylandBuffer  *buffer,
       cogl_format = COGL_PIXEL_FORMAT_RGB_565;
       break;
     case DRM_FORMAT_XBGR16161616F:
+      cogl_format = COGL_PIXEL_FORMAT_XBGR_FP_16161616;
+      break;
     case DRM_FORMAT_ABGR16161616F:
       cogl_format = COGL_PIXEL_FORMAT_ABGR_FP_16161616_PRE;
       break;
     case DRM_FORMAT_XRGB16161616F:
+      cogl_format = COGL_PIXEL_FORMAT_XRGB_FP_16161616;
+      break;
     case DRM_FORMAT_ARGB16161616F:
       cogl_format = COGL_PIXEL_FORMAT_ARGB_FP_16161616_PRE;
       break;
