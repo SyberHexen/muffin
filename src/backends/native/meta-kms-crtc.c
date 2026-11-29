@@ -21,6 +21,7 @@
 
 #include "backends/native/meta-kms-crtc.h"
 
+#include <errno.h>
 #include <math.h>
 #include <string.h>
 #include <drm_mode.h>
@@ -28,8 +29,10 @@
 #include <xf86drmMode.h>
 #include "backends/native/meta-kms-crtc-private.h"
 
+#include "backends/meta-color-transform.h"
 #include "backends/native/meta-kms-device-private.h"
 #include "backends/native/meta-kms-impl-device.h"
+#include "backends/native/meta-kms-plane.h"
 #include "backends/native/meta-kms-update-private.h"
 
 struct _MetaKmsCrtc
@@ -66,6 +69,26 @@ struct _MetaKmsCrtc
      * pipeline another Muffin (the login window) set is left alone */
     gboolean decided;
   } color_pipeline;
+
+  /* A BT.2100 view converted to PQ by its primary plane's color pipeline
+   * (see meta_kms_crtc_set_bt2100_in_plane()) */
+  struct {
+    MetaKmsPlane *plane;        /* NULL: converted in the view */
+    float sdr_white;            /* nits */
+
+    /* The plane we set the pipeline on, until cleared */
+    MetaKmsPlane *programmed_plane;
+    /* Looked for a pipeline another display server left on the plane */
+    gboolean checked_leftover;
+    /* The output configuration said whether the plane converts the view
+     * (see meta_kms_crtc_set_bt2100_in_plane()): until then, a pipeline
+     * another display server left is left alone */
+    gboolean decided;
+
+    /* The ramp last programmed, to program it again after a mode set */
+    int ramp_size;
+    uint16_t *ramp;               /* red, green, blue */
+  } bt2100;
 
   /* The gamma ramp clients asked for: on outputs in the BT.2100 color mode
    * the compositor applies it before converting to PQ, and the hardware
@@ -393,6 +416,30 @@ meta_kms_crtc_is_color_pipeline_programmed (MetaKmsCrtc *crtc)
 /* The same 2.2 power as the view's to-display conversion (see
  * meta_color_transform_get_composite_to_display_snippet()) */
 #define SDR_GAMMA 2.2
+
+static uint64_t
+get_object_prop_value (int      fd,
+                       uint32_t object_id,
+                       uint32_t object_type,
+                       uint32_t prop_id)
+{
+  drmModeObjectProperties *props;
+  uint64_t value = 0;
+  uint32_t i;
+
+  props = drmModeObjectGetProperties (fd, object_id, object_type);
+  if (!props)
+    return 0;
+
+  for (i = 0; i < props->count_props; i++)
+    {
+      if (props->props[i] == prop_id)
+        value = props->prop_values[i];
+    }
+  drmModeFreeObjectProperties (props);
+
+  return value;
+}
 
 static uint64_t
 get_crtc_prop_value (int      fd,
@@ -785,6 +832,393 @@ meta_kms_crtc_clear_color_pipeline (MetaKmsCrtc *crtc,
   crtc->color_pipeline.programmed = FALSE;
 }
 
+/* BT.709 to BT.2020 primaries in linear light, row major (ITU-R BT.2087),
+ * as meta_cc_bt709_to_bt2020 in meta-color-transform.c */
+static const double bt709_to_bt2020[9] = {
+  0.627403896, 0.329283039, 0.043313065,
+  0.069097289, 0.919540395, 0.011362316,
+  0.016391439, 0.088013308, 0.895595253,
+};
+
+/* S31.32 sign-magnitude, as KMS color properties take numbers */
+static uint64_t
+to_s31_32 (double v)
+{
+  return (v < 0.0 ? (UINT64_C (1) << 63) : 0) |
+         (uint64_t) (fabs (v) * 4294967296.0 + 0.5);
+}
+
+static MetaKmsPlane * get_plane_with_bt2100_pipeline (MetaKmsCrtc *crtc,
+                                                      int          fd);
+
+/**
+ * meta_kms_crtc_set_bt2100_in_plane:
+ * @plane: (nullable): the CRTC's primary plane, with a BT.2100 pipeline
+ *   (see meta_kms_plane_get_bt2100_pipeline()), or %NULL to stop
+ * @sdr_white: the output's SDR white level, in nits
+ *
+ * Has the plane's color pipeline convert the view (composited in its SDR
+ * encoding) to PQ from the next gamma update on, instead of the view: see
+ * meta_kms_crtc_program_bt2100_in_plane().
+ */
+void
+meta_kms_crtc_set_bt2100_in_plane (MetaKmsCrtc  *crtc,
+                                   MetaKmsPlane *plane,
+                                   float         sdr_white)
+{
+  g_return_if_fail (!plane || meta_kms_plane_get_bt2100_pipeline (plane));
+
+  crtc->bt2100.plane = plane;
+  crtc->bt2100.sdr_white = sdr_white;
+  crtc->bt2100.decided = TRUE;
+}
+
+/**
+ * meta_kms_crtc_keeps_leftover_bt2100_in_plane:
+ *
+ * Whether a gamma update leaves the CRTC's color state as it is: before the
+ * output configuration decided whether the plane converts the view, while
+ * a pipeline another display server (the login window's Muffin) left is on
+ * the plane. Taking it out only to set it again once configured would show
+ * the view unconverted in between (oversaturated), as the CRTC's pipeline
+ * is left alone (see meta_kms_crtc_set_gamma_without_mapping()).
+ */
+gboolean
+meta_kms_crtc_keeps_leftover_bt2100_in_plane (MetaKmsCrtc *crtc,
+                                              int          fd)
+{
+  return !crtc->bt2100.decided &&
+         !crtc->bt2100.programmed_plane &&
+         get_plane_with_bt2100_pipeline (crtc, fd) != NULL;
+}
+
+gboolean
+meta_kms_crtc_wants_bt2100_in_plane (MetaKmsCrtc *crtc)
+{
+  return crtc->bt2100.plane != NULL;
+}
+
+gboolean
+meta_kms_crtc_is_bt2100_in_plane_programmed (MetaKmsCrtc *crtc)
+{
+  return crtc->bt2100.programmed_plane != NULL;
+}
+
+static gboolean
+add_atomic_property (drmModeAtomicReq *req,
+                     uint32_t          object_id,
+                     uint32_t          prop_id,
+                     uint64_t          value)
+{
+  /* A property the object doesn't have needs no setting */
+  if (!prop_id)
+    return TRUE;
+
+  return drmModeAtomicAddProperty (req, object_id, prop_id, value) >= 0;
+}
+
+/**
+ * meta_kms_crtc_program_bt2100_in_plane:
+ *
+ * Sets the plane color pipeline chosen with
+ * meta_kms_crtc_set_bt2100_in_plane() in one atomic commit: the 2.2 decode
+ * of the SDR encoding (which keeps values past SDR white), SDR white scaled
+ * to its PQ level, BT.709 to BT.2020 and the PQ encode. The CRTC's own
+ * decode, matrix and ramp go out in the same commit: amdgpu refuses a
+ * DEGAMMA_LUT next to a plane color pipeline, and the PQ signal takes no
+ * ramp: the gamma ramp @red, @green, @blue (Night Light, color correction)
+ * goes in the plane's 3D LUT instead, applied to the SDR encoding as the
+ * view's conversion would (see meta_color_transform_get_pq_lut3d()). The
+ * plane keeps the pipeline through page flips and mode sets.
+ */
+gboolean
+meta_kms_crtc_program_bt2100_in_plane (MetaKmsCrtc     *crtc,
+                                       int              fd,
+                                       int              size,
+                                       const uint16_t  *red,
+                                       const uint16_t  *green,
+                                       const uint16_t  *blue,
+                                       GError         **error)
+{
+  MetaKmsPlane *plane = crtc->bt2100.plane;
+  const MetaKmsBt2100Pipeline *pipeline;
+  uint32_t plane_id;
+  gboolean has_scale = FALSE;
+  uint64_t matrix[12];
+  uint32_t matrix_blob_id = 0;
+  uint32_t lut3d_blob_id = 0;
+  gboolean neutral;
+  drmModeAtomicReq *req;
+  gboolean added;
+  double scale;
+  int ret;
+  int i;
+
+  g_return_val_if_fail (plane, FALSE);
+
+  pipeline = meta_kms_plane_get_bt2100_pipeline (plane);
+  plane_id = meta_kms_plane_get_id (plane);
+
+  /* The PQ 125 curve has 1.0 at 80 nits */
+  scale = crtc->bt2100.sdr_white / 80.0;
+
+  for (i = 0; i < pipeline->n_ops; i++)
+    {
+      if (pipeline->ops[i].role == META_KMS_COLOROP_ROLE_SCALE)
+        has_scale = TRUE;
+    }
+
+  /* Without a multiplier, the matrix scales too */
+  for (i = 0; i < 3; i++)
+    {
+      int j;
+
+      for (j = 0; j < 3; j++)
+        matrix[i * 4 + j] = to_s31_32 (bt709_to_bt2020[i * 3 + j] *
+                                       (has_scale ? 1.0 : scale));
+      matrix[i * 4 + 3] = 0;
+    }
+
+  if (drmModeCreatePropertyBlob (fd, matrix, sizeof (matrix),
+                                 &matrix_blob_id) != 0)
+    {
+      g_set_error (error, G_IO_ERROR, g_io_error_from_errno (errno),
+                   "Creating the color matrix failed: %s",
+                   g_strerror (errno));
+      return FALSE;
+    }
+
+  neutral = size < 2 ||
+            meta_color_transform_is_ramp_neutral (size, red, green, blue);
+
+  for (i = 0; i < pipeline->n_ops && !neutral; i++)
+    {
+      const MetaKmsColorop *op = &pipeline->ops[i];
+      int n = (int) op->lut3d_size;
+      g_autofree float *lut = NULL;
+      g_autofree struct drm_color_lut32 *entries = NULL;
+      int j;
+
+      if (op->role != META_KMS_COLOROP_ROLE_LUT3D)
+        continue;
+
+      lut = g_new (float, 3 * n * n * n);
+      meta_color_transform_get_pq_lut3d (n, crtc->bt2100.sdr_white,
+                                         size, red, green, blue, lut);
+
+      entries = g_new0 (struct drm_color_lut32, n * n * n);
+      for (j = 0; j < n * n * n; j++)
+        {
+          entries[j].red = (uint32_t) (CLAMP (lut[3 * j], 0.0f, 1.0f) * 4294967295.0 + 0.5);
+          entries[j].green = (uint32_t) (CLAMP (lut[3 * j + 1], 0.0f, 1.0f) * 4294967295.0 + 0.5);
+          entries[j].blue = (uint32_t) (CLAMP (lut[3 * j + 2], 0.0f, 1.0f) * 4294967295.0 + 0.5);
+        }
+
+      if (drmModeCreatePropertyBlob (fd, entries,
+                                     sizeof (*entries) * n * n * n,
+                                     &lut3d_blob_id) != 0)
+        {
+          g_set_error (error, G_IO_ERROR, g_io_error_from_errno (errno),
+                       "Creating the 3D LUT failed: %s", g_strerror (errno));
+          drmModeDestroyPropertyBlob (fd, matrix_blob_id);
+          return FALSE;
+        }
+    }
+
+  req = drmModeAtomicAlloc ();
+  added = add_atomic_property (req, plane_id,
+                               pipeline->color_pipeline_prop_id,
+                               pipeline->color_pipeline);
+
+  for (i = 0; i < pipeline->n_ops && added; i++)
+    {
+      const MetaKmsColorop *op = &pipeline->ops[i];
+
+      gboolean bypass;
+
+      bypass = op->role == META_KMS_COLOROP_ROLE_BYPASS ||
+               (op->role == META_KMS_COLOROP_ROLE_LUT3D && !lut3d_blob_id);
+      added = add_atomic_property (req, op->id, op->bypass_prop_id, bypass);
+
+      switch (op->role)
+        {
+        case META_KMS_COLOROP_ROLE_BYPASS:
+          break;
+        case META_KMS_COLOROP_ROLE_LUT3D:
+          if (lut3d_blob_id)
+            added = added &&
+                    add_atomic_property (req, op->id, op->data_prop_id,
+                                         lut3d_blob_id);
+          break;
+        case META_KMS_COLOROP_ROLE_DECODE:
+        case META_KMS_COLOROP_ROLE_ENCODE:
+          added = added &&
+                  add_atomic_property (req, op->id, op->curve_1d_type_prop_id,
+                                       op->curve_1d_type);
+          break;
+        case META_KMS_COLOROP_ROLE_SCALE:
+          added = added &&
+                  add_atomic_property (req, op->id, op->multiplier_prop_id,
+                                       to_s31_32 (scale));
+          break;
+        case META_KMS_COLOROP_ROLE_MATRIX:
+          added = added &&
+                  add_atomic_property (req, op->id, op->data_prop_id,
+                                       matrix_blob_id);
+          break;
+        }
+    }
+
+  added = added &&
+          add_atomic_property (req, crtc->id,
+                               crtc->color_pipeline.degamma_lut_prop_id, 0) &&
+          add_atomic_property (req, crtc->id,
+                               crtc->color_pipeline.ctm_prop_id, 0) &&
+          add_atomic_property (req, crtc->id,
+                               crtc->color_pipeline.gamma_lut_prop_id, 0);
+
+  ret = added ? drmModeAtomicCommit (fd, req, 0, NULL) : -ENOMEM;
+  if (ret != 0 && added)
+    ret = -errno;
+  drmModeAtomicFree (req);
+  drmModeDestroyPropertyBlob (fd, matrix_blob_id);
+  if (lut3d_blob_id)
+    drmModeDestroyPropertyBlob (fd, lut3d_blob_id);
+
+  if (ret != 0)
+    {
+      g_set_error (error, G_IO_ERROR, g_io_error_from_errno (-ret),
+                   "Setting plane %u's color pipeline for CRTC %u failed: %s",
+                   plane_id, crtc->id, g_strerror (-ret));
+      return FALSE;
+    }
+
+  crtc->bt2100.programmed_plane = plane;
+  crtc->color_pipeline.programmed = FALSE;
+
+  if (crtc->bt2100.ramp_size != size || (size > 0 && red != crtc->bt2100.ramp))
+    {
+      g_free (crtc->bt2100.ramp);
+      crtc->bt2100.ramp = NULL;
+      crtc->bt2100.ramp_size = size;
+      if (size > 0)
+        {
+          crtc->bt2100.ramp = g_new (uint16_t, 3 * size);
+          memcpy (crtc->bt2100.ramp, red, size * sizeof (uint16_t));
+          memcpy (crtc->bt2100.ramp + size, green, size * sizeof (uint16_t));
+          memcpy (crtc->bt2100.ramp + 2 * size, blue, size * sizeof (uint16_t));
+        }
+    }
+
+  return TRUE;
+}
+
+/* The primary plane with a BT.2100 pipeline set, ours or one another
+ * display server left there (as the CRTC's pipeline is left at exit, so the
+ * next one takes over without a frame in other colors), or NULL */
+static MetaKmsPlane *
+get_plane_with_bt2100_pipeline (MetaKmsCrtc *crtc,
+                                int          fd)
+{
+  MetaKmsPlane *primary;
+  const MetaKmsBt2100Pipeline *pipeline;
+
+  if (crtc->bt2100.programmed_plane)
+    return crtc->bt2100.programmed_plane;
+
+  if (crtc->bt2100.checked_leftover)
+    return NULL;
+
+  primary = meta_kms_device_get_primary_plane_for (crtc->device, crtc);
+  pipeline = primary ? meta_kms_plane_get_bt2100_pipeline (primary) : NULL;
+  if (pipeline &&
+      get_object_prop_value (fd, meta_kms_plane_get_id (primary),
+                             DRM_MODE_OBJECT_PLANE,
+                             pipeline->color_pipeline_prop_id))
+    return primary;
+
+  return NULL;
+}
+
+/**
+ * meta_kms_crtc_reprogram_bt2100_in_plane:
+ *
+ * Sets the plane color pipeline again, with the last gamma ramp, after a
+ * mode set on the CRTC: amdgpu (display engines before DCN 3.2) rebuilds a
+ * plane taking part in a legacy mode set without its color pipeline, which
+ * the legacy ioctl doesn't carry, so the plane then shows the view
+ * unconverted although its properties still name the pipeline.
+ */
+gboolean
+meta_kms_crtc_reprogram_bt2100_in_plane (MetaKmsCrtc  *crtc,
+                                         int           fd,
+                                         GError      **error)
+{
+  int size = crtc->bt2100.ramp_size;
+  const uint16_t *ramp = crtc->bt2100.ramp;
+
+  return meta_kms_crtc_program_bt2100_in_plane (crtc, fd, size,
+                                                ramp,
+                                                ramp ? ramp + size : NULL,
+                                                ramp ? ramp + 2 * size : NULL,
+                                                error);
+}
+
+/**
+ * meta_kms_crtc_clear_bt2100_in_plane:
+ *
+ * Takes the color pipeline we set (see
+ * meta_kms_crtc_program_bt2100_in_plane()) off its plane, so whatever the
+ * plane shows next (another view, the console, another display server) is
+ * not converted.
+ */
+void
+meta_kms_crtc_clear_bt2100_in_plane (MetaKmsCrtc *crtc,
+                                     int          fd)
+{
+  MetaKmsPlane *plane = crtc->bt2100.programmed_plane;
+  const MetaKmsBt2100Pipeline *pipeline;
+  drmModeAtomicReq *req;
+  int ret;
+
+  /* A pipeline is left on the plane when a display server exits (as the
+   * CRTC's, so the next one, such as the session after the login window,
+   * takes over without a frame in other colors): one found there the first
+   * time is ours to clear */
+  if (!plane && !crtc->bt2100.checked_leftover && crtc->bt2100.decided)
+    {
+      MetaKmsPlane *primary;
+
+      crtc->bt2100.checked_leftover = TRUE;
+      primary = meta_kms_device_get_primary_plane_for (crtc->device, crtc);
+      pipeline = primary ? meta_kms_plane_get_bt2100_pipeline (primary) : NULL;
+      if (pipeline &&
+          get_object_prop_value (fd, meta_kms_plane_get_id (primary),
+                                 DRM_MODE_OBJECT_PLANE,
+                                 pipeline->color_pipeline_prop_id))
+        plane = primary;
+    }
+
+  if (!plane)
+    return;
+
+  pipeline = meta_kms_plane_get_bt2100_pipeline (plane);
+
+  req = drmModeAtomicAlloc ();
+  if (add_atomic_property (req, meta_kms_plane_get_id (plane),
+                           pipeline->color_pipeline_prop_id, 0))
+    ret = drmModeAtomicCommit (fd, req, 0, NULL) == 0 ? 0 : -errno;
+  else
+    ret = -ENOMEM;
+  drmModeAtomicFree (req);
+
+  if (ret != 0)
+    g_warning ("Clearing plane %u's color pipeline failed: %s",
+               meta_kms_plane_get_id (plane), g_strerror (-ret));
+
+  crtc->bt2100.programmed_plane = NULL;
+}
+
 MetaKmsCrtc *
 meta_kms_crtc_new (MetaKmsImplDevice *impl_device,
                    drmModeCrtc       *drm_crtc,
@@ -813,6 +1247,7 @@ meta_kms_crtc_finalize (GObject *object)
   g_free (crtc->wanted_gamma.red);
   g_free (crtc->wanted_gamma.green);
   g_free (crtc->wanted_gamma.blue);
+  g_free (crtc->bt2100.ramp);
 
   G_OBJECT_CLASS (meta_kms_crtc_parent_class)->finalize (object);
 }

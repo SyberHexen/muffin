@@ -44,6 +44,11 @@ void meta_renderer_view_set_gamma (MetaRendererView     *view,
 void meta_renderer_view_set_to_display (MetaRendererView *view,
                                         const float       to_display[9]);
 
+void meta_renderer_view_set_pq_in_hardware (MetaRendererView *view,
+                                            gboolean          pq_in_hardware);
+
+gboolean meta_renderer_view_is_pq_in_hardware (MetaRendererView *view);
+
 gboolean meta_renderer_view_has_to_display (MetaRendererView *view);
 
 #endif /* META_RENDERER_VIEW_H */

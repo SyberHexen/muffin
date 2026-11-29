@@ -2992,11 +2992,20 @@ meta_renderer_native_create_surface_gbm (CoglOnscreen        *onscreen,
   if (onscreen_wants_10bit (onscreen_native))
     {
       /* Some drivers (NVIDIA) have no 10-bit configs, but half floats keep
-       * at least as much precision */
-      static const uint32_t deep_formats[] = {
+       * at least as much precision. A view converted to PQ by its plane
+       * holds HDR content past 1.0, so needs half floats; 10 bits would
+       * still show it, clipped at SDR white. */
+      static const uint32_t ten_bit_first[] = {
         GBM_FORMAT_XRGB2101010,
         GBM_FORMAT_ABGR16161616F,
       };
+      static const uint32_t half_float_first[] = {
+        GBM_FORMAT_ABGR16161616F,
+        GBM_FORMAT_XRGB2101010,
+      };
+      const uint32_t *deep_formats =
+        meta_output_kms_maps_bt2100_in_hardware (onscreen_native->output) ?
+        half_float_first : ten_bit_first;
       g_autoptr (GError) local_error = NULL;
       EGLint renderable_type = 0;
       unsigned int i;
@@ -3023,7 +3032,7 @@ meta_renderer_native_create_surface_gbm (CoglOnscreen        *onscreen,
        * requiring it would rule all of them out */
       renderable_type &= ~EGL_OPENGL_ES_BIT;
 
-      for (i = 0; i < G_N_ELEMENTS (deep_formats); i++)
+      for (i = 0; i < G_N_ELEMENTS (ten_bit_first); i++)
         {
           EGLConfig config;
 
@@ -3052,12 +3061,17 @@ meta_renderer_native_create_surface_gbm (CoglOnscreen        *onscreen,
                      deep_formats[i] == GBM_FORMAT_XRGB2101010 ?
                      "10-bit" : "half float",
                      onscreen_native->output->name);
-          /* Only half float buffers lose their contents outside the
-           * repainted region (NVIDIA, copied by the secondary GPU); 10-bit
-           * buffers keep partial redraws, which matter on HDR outputs,
-           * where every repainted pixel is composited at half float. */
+          /* Only half float buffers copied by the secondary GPU (NVIDIA)
+           * lose their contents outside the repainted region; others keep
+           * partial redraws, which matter on HDR outputs, where every
+           * repainted pixel is composited at half float. */
           onscreen_native->full_redraws =
-            deep_formats[i] != GBM_FORMAT_XRGB2101010;
+            deep_formats[i] == GBM_FORMAT_ABGR16161616F &&
+            onscreen_native->secondary_gpu_state;
+          if (deep_formats[i] != GBM_FORMAT_ABGR16161616F &&
+              meta_output_kms_maps_bt2100_in_hardware (onscreen_native->output))
+            g_warning ("No half float buffer for %s, HDR content will be "
+                       "clipped", onscreen_native->output->name);
           return TRUE;
         }
 
@@ -3791,6 +3805,7 @@ meta_renderer_native_create_view (MetaRenderer       *renderer,
   MetaRectangle view_layout;
   MetaRendererView *view;
   gboolean map_to_display;
+  gboolean pq_in_hardware;
   GError *error = NULL;
 
   crtc_config = crtc->config;
@@ -3815,12 +3830,15 @@ meta_renderer_native_create_view (MetaRenderer       *renderer,
   /* Mapped in the view only where the CRTC's color pipeline can't */
   map_to_display = meta_output_kms_wants_sdr_colors_mapped (output) &&
                    !meta_output_kms_maps_sdr_colors_in_hardware (output);
+  pq_in_hardware = meta_output_kms_maps_bt2100_in_hardware (output);
 
   /* An output in the BT.2100 color mode is composited in its SDR encoding, in
-   * half floats so HDR content can go past SDR white, and converted to PQ
+   * half floats so HDR content can go past SDR white, and converted to PQ:
+   * by its plane's color pipeline, straight from a half float onscreen, or
    * when the view is blitted to the output (see meta-color-transform.c). */
   if (view_transform != META_MONITOR_TRANSFORM_NORMAL ||
-      output->color_mode == META_OUTPUT_COLOR_MODE_BT2100 ||
+      (output->color_mode == META_OUTPUT_COLOR_MODE_BT2100 &&
+       !pq_in_hardware) ||
       map_to_display)
     {
       CoglPixelFormat offscreen_format = COGL_PIXEL_FORMAT_ANY;
@@ -3892,8 +3910,12 @@ meta_renderer_native_create_view (MetaRenderer       *renderer,
                        NULL);
   g_clear_pointer (&offscreen, cogl_object_unref);
 
-  /* A view in the BT.2100 color mode applies the CRTC's gamma ramp */
-  if (output->color_mode == META_OUTPUT_COLOR_MODE_BT2100)
+  if (pq_in_hardware)
+    meta_renderer_view_set_pq_in_hardware (view, TRUE);
+
+  /* A view in the BT.2100 color mode applies the CRTC's gamma ramp, unless
+   * the plane converts it (the ramp is then in the plane's 3D LUT) */
+  if (output->color_mode == META_OUTPUT_COLOR_MODE_BT2100 && !pq_in_hardware)
     {
       g_autofree uint16_t *red = NULL;
       g_autofree uint16_t *green = NULL;

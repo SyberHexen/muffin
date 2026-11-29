@@ -494,6 +494,20 @@ process_crtc_gamma (MetaKmsImpl    *impl,
   if (gamma->done_before_mode_set)
     return TRUE;
 
+  /* A BT.2100 view converted by its plane's color pipeline: the gamma
+   * update sets it (and takes the CRTC's own pipeline out) */
+  if (meta_kms_crtc_wants_bt2100_in_plane (crtc))
+    return meta_kms_crtc_program_bt2100_in_plane (crtc, fd, gamma->size,
+                                                  gamma->red, gamma->green,
+                                                  gamma->blue, error);
+
+  /* Before the output configuration decided, a plane pipeline another
+   * Muffin (the login window) left is left alone, with the ramp */
+  if (meta_kms_crtc_keeps_leftover_bt2100_in_plane (crtc, fd))
+    return TRUE;
+
+  meta_kms_crtc_clear_bt2100_in_plane (crtc, fd);
+
   /* SDR colors mapped to the display's primaries: the ramp goes in the
    * color pipeline, after the conversion */
   if (meta_kms_crtc_has_sdr_to_display (crtc))
@@ -530,7 +544,10 @@ process_crtc_gamma (MetaKmsImpl    *impl,
 /* A CRTC mapping SDR colors in its color pipeline gets it set before its
  * mode set: the first frame shown is then already mapped (the pipeline's
  * properties stay through a mode set), instead of a few frames in the
- * display's own oversaturated colors */
+ * display's own oversaturated colors. A plane color pipeline converting a
+ * BT.2100 view that is no longer wanted is taken out before the mode set
+ * too; one that is wanted is set after it, see
+ * process_bt2100_after_mode_sets(). */
 static gboolean
 process_crtc_color_pipeline_before_mode_set (MetaKmsImpl    *impl,
                                              MetaKmsUpdate  *update,
@@ -539,7 +556,11 @@ process_crtc_color_pipeline_before_mode_set (MetaKmsImpl    *impl,
 {
   MetaKmsCrtcGamma *gamma = update_entry;
 
-  if (!meta_kms_crtc_has_sdr_to_display (gamma->crtc))
+  if (meta_kms_crtc_wants_bt2100_in_plane (gamma->crtc))
+    return TRUE;
+
+  if (!meta_kms_crtc_has_sdr_to_display (gamma->crtc) &&
+      !meta_kms_crtc_is_bt2100_in_plane_programmed (gamma->crtc))
     return TRUE;
 
   if (!process_crtc_gamma (impl, update, update_entry, error))
@@ -1046,6 +1067,49 @@ discard_page_flip (MetaKmsImpl     *impl,
 }
 
 static gboolean
+update_has_crtc_gamma (MetaKmsUpdate *update,
+                       MetaKmsCrtc   *crtc)
+{
+  GList *l;
+
+  for (l = meta_kms_update_get_crtc_gammas (update); l; l = l->next)
+    {
+      MetaKmsCrtcGamma *gamma = l->data;
+
+      if (gamma->crtc == crtc)
+        return TRUE;
+    }
+
+  return FALSE;
+}
+
+/* A legacy mode set rebuilds the plane without its color pipeline on
+ * amdgpu (see meta_kms_crtc_reprogram_bt2100_in_plane()): a CRTC whose
+ * plane converts its BT.2100 view gets the pipeline again, from the gamma
+ * update if the update has one (process_crtc_gamma()), else with its last
+ * ramp */
+static gboolean
+process_bt2100_after_mode_set (MetaKmsImpl    *impl,
+                               MetaKmsUpdate  *update,
+                               gpointer        update_entry,
+                               GError        **error)
+{
+  MetaKmsModeSet *mode_set = update_entry;
+  MetaKmsCrtc *crtc = mode_set->crtc;
+  MetaKmsImplDevice *impl_device =
+    meta_kms_device_get_impl_device (meta_kms_crtc_get_device (crtc));
+
+  if (!mode_set->drm_mode ||
+      !meta_kms_crtc_wants_bt2100_in_plane (crtc) ||
+      update_has_crtc_gamma (update, crtc))
+    return TRUE;
+
+  return meta_kms_crtc_reprogram_bt2100_in_plane (crtc,
+                                                  meta_kms_impl_device_get_fd (impl_device),
+                                                  error);
+}
+
+static gboolean
 process_entries (MetaKmsImpl     *impl,
                  MetaKmsUpdate   *update,
                  GList           *entries,
@@ -1182,9 +1246,18 @@ get_atomic_device (MetaKmsImplSimple *impl_simple,
   adev = g_new0 (AtomicDevice, 1);
   adev->device = device;
   adev->fd = fd;
+  /* Also on devices with plane color pipelines: a legacy cursor ioctl is a
+   * commit allowed to change modes, and amdgpu (display engines before
+   * DCN 3.2) rebuilds the planes of such a commit without the color
+   * pipeline it doesn't carry, so the cursor coming back onto an output
+   * would leave its view unconverted (see
+   * meta_kms_crtc_reprogram_bt2100_in_plane()). Atomic commits without
+   * ALLOW_MODESET leave the planes alone. */
   adev->disabled =
     g_strcmp0 (g_getenv ("MUFFIN_DEBUG_ATOMIC_CURSOR"), "0") == 0 ||
-    !meta_kms_device_has_slow_cursor_updates (device) ||
+    (!meta_kms_device_has_slow_cursor_updates (device) &&
+     !meta_kms_impl_device_has_plane_color_pipelines (
+        meta_kms_device_get_impl_device (device))) ||
     drmSetClientCap (fd, DRM_CLIENT_CAP_ATOMIC, 1) != 0;
   if (!adev->disabled)
     {
@@ -1837,6 +1910,13 @@ meta_kms_impl_simple_process_update (MetaKmsImpl   *impl,
     }
 
   mode_set_color_properties (update, COLOR_PROPERTIES_REMEMBER);
+
+  if (!process_entries (impl,
+                        update,
+                        meta_kms_update_get_mode_sets (update),
+                        process_bt2100_after_mode_set,
+                        &error))
+    goto err_planes_not_assigned;
 
   if (!process_entries (impl,
                         update,

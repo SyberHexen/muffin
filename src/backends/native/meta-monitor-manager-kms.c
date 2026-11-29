@@ -502,7 +502,8 @@ update_view_gamma (MetaMonitorManager *manager,
 }
 
 /* Applies @output's gamma ramp (the clients', with its color correction):
- * on the hardware, or in the view in the BT.2100 color mode */
+ * on the hardware, or in the view in the BT.2100 color mode when the view
+ * converts to PQ */
 static void
 apply_output_gamma (MetaMonitorManager *manager,
                     MetaOutput         *output)
@@ -520,7 +521,10 @@ apply_output_gamma (MetaMonitorManager *manager,
   if (!crtc)
     return;
 
-  if (output->color_mode == META_OUTPUT_COLOR_MODE_BT2100)
+  /* Unless the plane converts the view to PQ, which takes the ramp in its
+   * color pipeline */
+  if (output->color_mode == META_OUTPUT_COLOR_MODE_BT2100 &&
+      !meta_output_kms_maps_bt2100_in_hardware (output))
     {
       if (meta_output_kms_get_gamma (output, &size, &red, &green, &blue))
         update_view_gamma (manager, crtc, size, red, green, blue);

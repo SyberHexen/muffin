@@ -248,6 +248,12 @@ get_sdr_transfer (void)
   return transfer;
 }
 
+gboolean
+meta_color_transform_sdr_transfer_is_srgb (void)
+{
+  return g_strcmp0 (get_sdr_transfer (), "srgb") == 0;
+}
+
 /* The CPU side of the SDR decode in the snippets (see get_sdr_transfer) */
 static float
 sdr_to_linear (float e)
@@ -266,6 +272,176 @@ linear_to_pq (float l)
   float y = powf (CLAMP (l, 0.0f, 1.0f), m1);
 
   return powf ((c1 + c2 * y) / (1.0f + c3 * y), m2);
+}
+
+/* Double precision helpers for meta_color_transform_get_pq_lut3d(), sign
+ * preserving like the snippets' (meta_cc_*_to_linear and back) */
+static double
+sdr_to_linear_signed (double e)
+{
+  double a = fabs (e);
+  double l;
+
+  if (g_strcmp0 (get_sdr_transfer (), "srgb") == 0)
+    l = a <= 0.04045 ? a / 12.92 : pow ((a + 0.055) / 1.055, 2.4);
+  else
+    l = pow (a, 2.2);
+
+  return e < 0.0 ? -l : l;
+}
+
+static double
+linear_to_sdr_signed (double l)
+{
+  double a = fabs (l);
+  double e;
+
+  if (g_strcmp0 (get_sdr_transfer (), "srgb") == 0)
+    e = a <= 0.0031308 ? a * 12.92 : 1.055 * pow (a, 1.0 / 2.4) - 0.055;
+  else
+    e = pow (a, 1.0 / 2.2);
+
+  return l < 0.0 ? -e : e;
+}
+
+/* SMPTE ST 2084, as a fraction of 10000 cd/m² */
+static double
+pq_to_linear_d (double e)
+{
+  const double m1 = 0.1593017578125, m2 = 78.84375;
+  const double c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+  double p = pow (CLAMP (e, 0.0, 1.0), 1.0 / m2);
+
+  return pow (MAX (p - c1, 0.0) / (c2 - c3 * p), 1.0 / m1);
+}
+
+static double
+linear_to_pq_d (double l)
+{
+  const double m1 = 0.1593017578125, m2 = 78.84375;
+  const double c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+  double y = pow (CLAMP (l, 0.0, 1.0), m1);
+
+  return pow ((c1 + c2 * y) / (1.0 + c3 * y), m2);
+}
+
+/* One channel of the gamma ramp at @v, as meta_cc_lut_channel() takes it:
+ * past the ends it continues in proportion (above) or offset (below) */
+static double
+apply_ramp_channel (int             size,
+                    const uint16_t *ramp,
+                    double          v)
+{
+  double p;
+  int i;
+
+  if (v >= 1.0)
+    return ramp[size - 1] / 65535.0 * v;
+  if (v <= 0.0)
+    return ramp[0] / 65535.0 + v;
+
+  p = v * (size - 1);
+  i = MIN ((int) p, size - 2);
+
+  return (ramp[i] + (ramp[i + 1] - ramp[i]) * (p - i)) / 65535.0;
+}
+
+/**
+ * meta_color_transform_get_pq_lut3d: (skip)
+ * @size: entries per axis
+ * @sdr_white: the luminance SDR white is shown at, in cd/m²
+ * @ramp_size: entries of the gamma ramp, at least 2
+ * @lut: (out caller-allocates): @size³ R, G, B triplets, red changing
+ *   fastest (index R + size * (G + size * B)), each 0..1
+ *
+ * A 3D LUT from PQ signals (BT.2020) to PQ signals that applies the gamma
+ * ramp the way the composite to PQ LUT snippet does: to the SDR encoding of
+ * the BT.709 colors, before the conversion to PQ. For a display engine
+ * that converts views to PQ itself, after a PQ shaper.
+ */
+void
+meta_color_transform_get_pq_lut3d (int             size,
+                                   float           sdr_white,
+                                   int             ramp_size,
+                                   const uint16_t *red,
+                                   const uint16_t *green,
+                                   const uint16_t *blue,
+                                   float          *lut)
+{
+  /* BT.709 to BT.2020 (ITU-R BT.2087), and back */
+  static const double to_bt2020[3][3] = {
+    { 0.627403896, 0.329283039, 0.043313065 },
+    { 0.069097289, 0.919540395, 0.011362316 },
+    { 0.016391439, 0.088013308, 0.895595253 },
+  };
+  static const double to_bt709[3][3] = {
+    {  1.660491002, -0.587641138, -0.072849864 },
+    { -0.124550474,  1.132899897, -0.008349423 },
+    { -0.018150763, -0.100578898,  1.118729661 },
+  };
+  const uint16_t *ramps[3] = { red, green, blue };
+  double white = sdr_white / 10000.0;
+  int r, g, b;
+
+  for (b = 0; b < size; b++)
+    for (g = 0; g < size; g++)
+      for (r = 0; r < size; r++)
+        {
+          double pq[3] = {
+            (double) r / (size - 1),
+            (double) g / (size - 1),
+            (double) b / (size - 1),
+          };
+          double l2020[3], e709[3];
+          float *out = &lut[3 * (r + size * (g + size * b))];
+          int c;
+
+          /* To the SDR encoding: 1.0 = SDR white */
+          for (c = 0; c < 3; c++)
+            l2020[c] = pq_to_linear_d (pq[c]) / white;
+
+          for (c = 0; c < 3; c++)
+            {
+              double l709 = to_bt709[c][0] * l2020[0] +
+                            to_bt709[c][1] * l2020[1] +
+                            to_bt709[c][2] * l2020[2];
+
+              e709[c] = sdr_to_linear_signed (
+                apply_ramp_channel (ramp_size, ramps[c],
+                                    linear_to_sdr_signed (l709)));
+            }
+
+          for (c = 0; c < 3; c++)
+            {
+              double l = to_bt2020[c][0] * e709[0] +
+                         to_bt2020[c][1] * e709[1] +
+                         to_bt2020[c][2] * e709[2];
+
+              out[c] = (float) linear_to_pq_d (MAX (l, 0.0) * white);
+            }
+        }
+}
+
+/* Whether @ramp (@size entries) maps every value to itself */
+gboolean
+meta_color_transform_is_ramp_neutral (int             size,
+                                      const uint16_t *red,
+                                      const uint16_t *green,
+                                      const uint16_t *blue)
+{
+  int i;
+
+  for (i = 0; i < size; i++)
+    {
+      int v = (int) (((int64_t) i * 65535) / (size - 1));
+
+      if (ABS (red[i] - v) > 1 ||
+          ABS (green[i] - v) > 1 ||
+          ABS (blue[i] - v) > 1)
+        return FALSE;
+    }
+
+  return TRUE;
 }
 
 /**

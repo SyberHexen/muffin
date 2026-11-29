@@ -41,6 +41,23 @@ CoglSnippet * meta_color_transform_get_composite_to_pq_snippet (void);
 
 CoglSnippet * meta_color_transform_get_composite_to_pq_lut_snippet (void);
 
+void meta_color_transform_get_pq_lut3d (int             size,
+                                        float           sdr_white,
+                                        int             ramp_size,
+                                        const uint16_t *red,
+                                        const uint16_t *green,
+                                        const uint16_t *blue,
+                                        float          *lut);
+
+gboolean meta_color_transform_is_ramp_neutral (int             size,
+                                               const uint16_t *red,
+                                               const uint16_t *green,
+                                               const uint16_t *blue);
+
+/* Whether the SDR encoding is sRGB's piecewise curve rather than a 2.2
+ * power (MUFFIN_HDR_SDR_TRANSFER) */
+gboolean meta_color_transform_sdr_transfer_is_srgb (void);
+
 /* How the content of a surface is encoded */
 typedef enum
 {

@@ -50,6 +50,9 @@ struct _MetaKmsImplDevice
   GList *planes;
 
   MetaKmsDeviceCaps caps;
+
+  /* DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE is set on fd */
+  gboolean has_plane_color_pipelines;
 };
 
 G_DEFINE_TYPE (MetaKmsImplDevice, meta_kms_impl_device, G_TYPE_OBJECT)
@@ -425,6 +428,7 @@ meta_kms_impl_device_new (MetaKmsDevice  *device,
   MetaKmsImplDevice *impl_device;
   int ret;
   drmModeRes *drm_resources;
+  gboolean has_plane_color_pipelines = FALSE;
 
   meta_assert_in_kms_impl (kms);
 
@@ -438,6 +442,24 @@ meta_kms_impl_device_new (MetaKmsDevice  *device,
                    g_strerror (saved_errno));
       return NULL;
     }
+
+#ifdef DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE
+  /* Plane color pipelines (see meta_kms_plane_get_bt2100_pipeline()) are
+   * atomic, and only listed once asked for. A device without them is left
+   * as it was. */
+  if (drmSetClientCap (fd, DRM_CLIENT_CAP_ATOMIC, 1) == 0)
+    {
+      if (drmSetClientCap (fd, DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE, 1) == 0)
+        {
+          has_plane_color_pipelines = TRUE;
+        }
+      else
+        {
+          drmSetClientCap (fd, DRM_CLIENT_CAP_ATOMIC, 0);
+          drmSetClientCap (fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+        }
+    }
+#endif
 
   drm_resources = drmModeGetResources (fd);
   if (!drm_resources)
@@ -454,6 +476,7 @@ meta_kms_impl_device_new (MetaKmsDevice  *device,
   impl_device->device = device;
   impl_device->impl = impl;
   impl_device->fd = fd;
+  impl_device->has_plane_color_pipelines = has_plane_color_pipelines;
 
   init_caps (impl_device);
 
@@ -470,6 +493,12 @@ meta_kms_impl_device_new (MetaKmsDevice  *device,
                                   impl_device);
 
   return impl_device;
+}
+
+gboolean
+meta_kms_impl_device_has_plane_color_pipelines (MetaKmsImplDevice *impl_device)
+{
+  return impl_device->has_plane_color_pipelines;
 }
 
 int

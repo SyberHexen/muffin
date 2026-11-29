@@ -257,6 +257,16 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
           if (!crtc->config || !crtc->config->mode)
             goto reconcile;
 
+          /* An output whose plane converts its view to PQ shows a client
+           * buffer through that conversion, which suits SDR content only,
+           * and a legacy page flip can't change the plane's half float
+           * format: scanout there needs atomic flips that set the pipeline
+           * per buffer. */
+          reason = "plane converts the view to PQ";
+          if (META_IS_RENDERER_VIEW (stage_view) &&
+              meta_renderer_view_is_pq_in_hardware (META_RENDERER_VIEW (stage_view)))
+            goto reconcile;
+
           /* Only HDR10 content can go straight to an output in the BT.2100
            * color mode, and only content needing no conversion (BT.709 SDR)
            * to the others: the rest has to be composited to be converted. */
