@@ -34,6 +34,49 @@ enum _MetaKmsPlaneType
   META_KMS_PLANE_TYPE_OVERLAY,
 };
 
+/* What an operation of a plane color pipeline does when the plane shows a
+ * BT.2100 view (see MetaKmsBt2100Pipeline) */
+typedef enum _MetaKmsColoropRole
+{
+  META_KMS_COLOROP_ROLE_BYPASS,   /* left out */
+  META_KMS_COLOROP_ROLE_DECODE,   /* SDR encoding to linear */
+  META_KMS_COLOROP_ROLE_SCALE,    /* 1.0 = SDR white to 1.0 = 80 nits */
+  META_KMS_COLOROP_ROLE_MATRIX,   /* BT.709 to BT.2020 primaries */
+  META_KMS_COLOROP_ROLE_ENCODE,   /* linear to PQ */
+  META_KMS_COLOROP_ROLE_LUT3D,    /* PQ to PQ, applying the gamma ramp; left
+                                   * out while the ramp is neutral */
+} MetaKmsColoropRole;
+
+typedef struct _MetaKmsColorop
+{
+  uint32_t id;
+  MetaKmsColoropRole role;
+
+  uint32_t bypass_prop_id;
+  uint32_t curve_1d_type_prop_id;
+  uint64_t curve_1d_type;         /* the curve of a DECODE or ENCODE */
+  uint32_t multiplier_prop_id;
+  uint32_t data_prop_id;
+  uint32_t lut3d_size;            /* entries per axis of a LUT3D */
+} MetaKmsColorop;
+
+#define META_KMS_MAX_COLOROPS 16
+
+/*
+ * A plane color pipeline (drm_colorop chain) that converts a view composited
+ * in its SDR encoding (half floats, 1.0 = SDR white, see
+ * meta-color-transform.c) to the PQ signal of a BT.2100 output, so the view
+ * needs no offscreen conversion. Without a SCALE operation, the MATRIX
+ * scales too.
+ */
+typedef struct _MetaKmsBt2100Pipeline
+{
+  uint32_t color_pipeline_prop_id;
+  uint64_t color_pipeline;        /* the COLOR_PIPELINE value selecting it */
+  int n_ops;
+  MetaKmsColorop ops[META_KMS_MAX_COLOROPS];
+} MetaKmsBt2100Pipeline;
+
 #define META_TYPE_KMS_PLANE meta_kms_plane_get_type ()
 G_DECLARE_FINAL_TYPE (MetaKmsPlane, meta_kms_plane,
                       META, KMS_PLANE, GObject)
@@ -65,6 +108,8 @@ gboolean meta_kms_plane_get_optimal_cursor_size (MetaKmsPlane *plane,
                                                  int           required_height,
                                                  int          *out_width,
                                                  int          *out_height);
+
+const MetaKmsBt2100Pipeline * meta_kms_plane_get_bt2100_pipeline (MetaKmsPlane *plane);
 
 void meta_kms_plane_update_set_rotation (MetaKmsPlane           *plane,
                                          MetaKmsPlaneAssignment *plane_assignment,

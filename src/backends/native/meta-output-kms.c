@@ -24,6 +24,7 @@
 
 #include "backends/native/meta-output-kms.h"
 
+#include <drm_fourcc.h>
 #include <errno.h>
 #include <math.h>
 #include <stdlib.h>
@@ -34,6 +35,7 @@
 #include "backends/native/meta-kms-connector.h"
 #include "backends/native/meta-kms-crtc.h"
 #include "backends/native/meta-kms-device.h"
+#include "backends/native/meta-kms-plane.h"
 #include "backends/native/meta-kms-utils.h"
 #include "backends/native/meta-crtc-kms.h"
 
@@ -204,6 +206,48 @@ meta_output_kms_maps_sdr_colors_in_hardware (MetaOutput *output)
          meta_kms_crtc_supports_color_pipeline (meta_crtc_kms_get_kms_crtc (crtc));
 }
 
+/* The primary plane of @output's CRTC if its color pipeline can convert a
+ * BT.2100 view to PQ (see meta_kms_plane_get_bt2100_pipeline()) and it can
+ * show the half float buffer the view is then composited in */
+static MetaKmsPlane *
+get_bt2100_plane (MetaOutput *output)
+{
+  MetaCrtc *crtc = meta_output_get_assigned_crtc (output);
+  MetaKmsCrtc *kms_crtc;
+  MetaKmsPlane *plane;
+
+  if (!crtc)
+    return NULL;
+
+  kms_crtc = meta_crtc_kms_get_kms_crtc (crtc);
+  plane = meta_kms_device_get_primary_plane_for (meta_kms_crtc_get_device (kms_crtc),
+                                                 kms_crtc);
+  if (!plane ||
+      !meta_kms_plane_get_bt2100_pipeline (plane) ||
+      !meta_kms_plane_is_format_supported (plane, DRM_FORMAT_ABGR16161616F))
+    return NULL;
+
+  return plane;
+}
+
+/* Whether a view of @output in the BT.2100 color mode is converted to PQ by
+ * its plane's color pipeline, so it is composited straight into a half float
+ * buffer, with no offscreen framebuffer and no conversion pass;
+ * MUFFIN_DEBUG_BT2100_SHADER=1 converts it in the view as before, for
+ * comparisons */
+gboolean
+meta_output_kms_maps_bt2100_in_hardware (MetaOutput *output)
+{
+  static int use_shader = -1;
+
+  if (use_shader < 0)
+    use_shader = g_strcmp0 (g_getenv ("MUFFIN_DEBUG_BT2100_SHADER"), "1") == 0;
+
+  return !use_shader &&
+         output->color_mode == META_OUTPUT_COLOR_MODE_BT2100 &&
+         get_bt2100_plane (output) != NULL;
+}
+
 void
 meta_output_kms_set_color_properties (MetaOutput    *output,
                                       MetaKmsUpdate *kms_update)
@@ -245,8 +289,8 @@ meta_output_kms_set_color_properties (MetaOutput    *output,
     }
 
   /* In the BT.2100 color mode the view applies the gamma ramp before
-   * converting to PQ, so the hardware's is neutral; in SDR the hardware
-   * applies it, with the color correction */
+   * converting to PQ, so the hardware's is neutral, unless the plane converts
+   * to PQ; in SDR the hardware applies it, with the color correction */
   if (meta_output_get_assigned_crtc (output))
     {
       MetaKmsCrtc *kms_crtc =
@@ -258,6 +302,13 @@ meta_output_kms_set_color_properties (MetaOutput    *output,
 
       gboolean sdr_in_hardware =
         meta_output_kms_maps_sdr_colors_in_hardware (output);
+      gboolean bt2100_in_hardware =
+        meta_output_kms_maps_bt2100_in_hardware (output);
+
+      meta_kms_crtc_set_bt2100_in_plane (kms_crtc,
+                                         bt2100_in_hardware ?
+                                         get_bt2100_plane (output) : NULL,
+                                         meta_output_get_sdr_white_level (output));
 
       if (sdr_in_hardware)
         {
@@ -272,8 +323,12 @@ meta_output_kms_set_color_properties (MetaOutput    *output,
           meta_kms_crtc_set_sdr_to_display (kms_crtc, NULL);
         }
 
-      /* A gamma update also programs (or clears) the color pipeline */
-      if (output->color_mode == META_OUTPUT_COLOR_MODE_BT2100)
+      /* A gamma update also programs (or clears) the color pipeline; with
+       * the plane converting to PQ, the ramp goes in its 3D LUT */
+      if (bt2100_in_hardware &&
+          meta_output_kms_get_gamma (output, &size, &red, &green, &blue))
+        meta_kms_crtc_set_gamma (kms_crtc, kms_update, size, red, green, blue);
+      else if (output->color_mode == META_OUTPUT_COLOR_MODE_BT2100)
         meta_kms_crtc_set_neutral_gamma (kms_crtc, kms_update);
       else if (meta_output_kms_get_gamma (output, &size, &red, &green, &blue))
         meta_kms_crtc_set_gamma (kms_crtc, kms_update, size, red, green, blue);
