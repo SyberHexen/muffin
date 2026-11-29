@@ -90,6 +90,16 @@ struct _MetaKmsCrtc
     uint16_t *ramp;               /* red, green, blue */
   } bt2100;
 
+  /* Color state added to an atomic commit, taken as current once it went
+   * through (see meta_kms_crtc_color_state_committed()) */
+  struct {
+    gboolean added;
+    MetaKmsPlane *bt2100_plane;
+    gboolean sdr_mapped;
+    int ramp_size;
+    uint16_t *ramp;
+  } pending;
+
   /* The gamma ramp clients asked for: on outputs in the BT.2100 color mode
    * the compositor applies it before converting to PQ, and the hardware
    * ramp stays neutral */
@@ -931,14 +941,19 @@ add_atomic_property (drmModeAtomicReq *req,
  * view's conversion would (see meta_color_transform_get_pq_lut3d()). The
  * plane keeps the pipeline through page flips and mode sets.
  */
-gboolean
-meta_kms_crtc_program_bt2100_in_plane (MetaKmsCrtc     *crtc,
-                                       int              fd,
-                                       int              size,
-                                       const uint16_t  *red,
-                                       const uint16_t  *green,
-                                       const uint16_t  *blue,
-                                       GError         **error)
+/* Adds the plane color pipeline chosen with meta_kms_crtc_set_bt2100_in_plane()
+ * to @req, and the CRTC's own decode, matrix and ramp taken out; the blobs
+ * it creates are appended to @blobs, to be destroyed after the commit */
+static gboolean
+add_bt2100_in_plane (MetaKmsCrtc       *crtc,
+                     int                fd,
+                     drmModeAtomicReq  *req,
+                     GArray            *blobs,
+                     int                size,
+                     const uint16_t    *red,
+                     const uint16_t    *green,
+                     const uint16_t    *blue,
+                     GError           **error)
 {
   MetaKmsPlane *plane = crtc->bt2100.plane;
   const MetaKmsBt2100Pipeline *pipeline;
@@ -948,10 +963,8 @@ meta_kms_crtc_program_bt2100_in_plane (MetaKmsCrtc     *crtc,
   uint32_t matrix_blob_id = 0;
   uint32_t lut3d_blob_id = 0;
   gboolean neutral;
-  drmModeAtomicReq *req;
   gboolean added;
   double scale;
-  int ret;
   int i;
 
   g_return_val_if_fail (plane, FALSE);
@@ -987,6 +1000,7 @@ meta_kms_crtc_program_bt2100_in_plane (MetaKmsCrtc     *crtc,
                    g_strerror (errno));
       return FALSE;
     }
+  g_array_append_val (blobs, matrix_blob_id);
 
   neutral = size < 2 ||
             meta_color_transform_is_ramp_neutral (size, red, green, blue);
@@ -1020,12 +1034,11 @@ meta_kms_crtc_program_bt2100_in_plane (MetaKmsCrtc     *crtc,
         {
           g_set_error (error, G_IO_ERROR, g_io_error_from_errno (errno),
                        "Creating the 3D LUT failed: %s", g_strerror (errno));
-          drmModeDestroyPropertyBlob (fd, matrix_blob_id);
           return FALSE;
         }
+      g_array_append_val (blobs, lut3d_blob_id);
     }
 
-  req = drmModeAtomicAlloc ();
   added = add_atomic_property (req, plane_id,
                                pipeline->color_pipeline_prop_id,
                                pipeline->color_pipeline);
@@ -1033,7 +1046,6 @@ meta_kms_crtc_program_bt2100_in_plane (MetaKmsCrtc     *crtc,
   for (i = 0; i < pipeline->n_ops && added; i++)
     {
       const MetaKmsColorop *op = &pipeline->ops[i];
-
       gboolean bypass;
 
       bypass = op->role == META_KMS_COLOROP_ROLE_BYPASS ||
@@ -1076,41 +1088,222 @@ meta_kms_crtc_program_bt2100_in_plane (MetaKmsCrtc     *crtc,
                                crtc->color_pipeline.ctm_prop_id, 0) &&
           add_atomic_property (req, crtc->id,
                                crtc->color_pipeline.gamma_lut_prop_id, 0);
+  if (!added)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
+                   "Adding plane %u's color pipeline to the commit failed",
+                   plane_id);
+      return FALSE;
+    }
 
-  ret = added ? drmModeAtomicCommit (fd, req, 0, NULL) : -ENOMEM;
-  if (ret != 0 && added)
-    ret = -errno;
+  return TRUE;
+}
+
+static void
+destroy_blobs (int     fd,
+               GArray *blobs)
+{
+  unsigned int i;
+
+  for (i = 0; i < blobs->len; i++)
+    drmModeDestroyPropertyBlob (fd, g_array_index (blobs, uint32_t, i));
+  g_array_set_size (blobs, 0);
+}
+
+/* The ramp the plane pipeline was last set with, for setting it again */
+static void
+store_bt2100_ramp (MetaKmsCrtc    *crtc,
+                   int             size,
+                   const uint16_t *red,
+                   const uint16_t *green,
+                   const uint16_t *blue)
+{
+  uint16_t *ramp = NULL;
+
+  if (size > 0 && red)
+    {
+      ramp = g_new (uint16_t, 3 * size);
+      memcpy (ramp, red, size * sizeof (uint16_t));
+      memcpy (ramp + size, green, size * sizeof (uint16_t));
+      memcpy (ramp + 2 * size, blue, size * sizeof (uint16_t));
+    }
+
+  g_free (crtc->bt2100.ramp);
+  crtc->bt2100.ramp = ramp;
+  crtc->bt2100.ramp_size = ramp ? size : 0;
+}
+
+/**
+ * meta_kms_crtc_program_bt2100_in_plane:
+ *
+ * Sets the plane color pipeline chosen with
+ * meta_kms_crtc_set_bt2100_in_plane() in one atomic commit: the 2.2 decode
+ * of the SDR encoding (which keeps values past SDR white), SDR white scaled
+ * to its PQ level, BT.709 to BT.2020 and the PQ encode. The CRTC's own
+ * decode, matrix and ramp go out in the same commit: amdgpu refuses a
+ * DEGAMMA_LUT next to a plane color pipeline, and the PQ signal takes no
+ * ramp: the gamma ramp @red, @green, @blue (Night Light, color correction)
+ * goes in the plane's 3D LUT instead, applied to the SDR encoding as the
+ * view's conversion would (see meta_color_transform_get_pq_lut3d()). The
+ * plane keeps the pipeline through page flips. For the legacy KMS path;
+ * atomic commits add it with meta_kms_crtc_add_color_state().
+ */
+gboolean
+meta_kms_crtc_program_bt2100_in_plane (MetaKmsCrtc     *crtc,
+                                       int              fd,
+                                       int              size,
+                                       const uint16_t  *red,
+                                       const uint16_t  *green,
+                                       const uint16_t  *blue,
+                                       GError         **error)
+{
+  g_autoptr (GArray) blobs = g_array_new (FALSE, FALSE, sizeof (uint32_t));
+  drmModeAtomicReq *req;
+  int ret;
+
+  req = drmModeAtomicAlloc ();
+  if (!add_bt2100_in_plane (crtc, fd, req, blobs, size, red, green, blue,
+                            error))
+    {
+      drmModeAtomicFree (req);
+      destroy_blobs (fd, blobs);
+      return FALSE;
+    }
+
+  ret = drmModeAtomicCommit (fd, req, 0, NULL);
   drmModeAtomicFree (req);
-  drmModeDestroyPropertyBlob (fd, matrix_blob_id);
-  if (lut3d_blob_id)
-    drmModeDestroyPropertyBlob (fd, lut3d_blob_id);
+  destroy_blobs (fd, blobs);
 
   if (ret != 0)
     {
       g_set_error (error, G_IO_ERROR, g_io_error_from_errno (-ret),
                    "Setting plane %u's color pipeline for CRTC %u failed: %s",
-                   plane_id, crtc->id, g_strerror (-ret));
+                   meta_kms_plane_get_id (crtc->bt2100.plane), crtc->id,
+                   g_strerror (-ret));
       return FALSE;
     }
 
-  crtc->bt2100.programmed_plane = plane;
+  crtc->bt2100.programmed_plane = crtc->bt2100.plane;
+  crtc->bt2100.checked_leftover = TRUE;
   crtc->color_pipeline.programmed = FALSE;
-
-  if (crtc->bt2100.ramp_size != size || (size > 0 && red != crtc->bt2100.ramp))
-    {
-      g_free (crtc->bt2100.ramp);
-      crtc->bt2100.ramp = NULL;
-      crtc->bt2100.ramp_size = size;
-      if (size > 0)
-        {
-          crtc->bt2100.ramp = g_new (uint16_t, 3 * size);
-          memcpy (crtc->bt2100.ramp, red, size * sizeof (uint16_t));
-          memcpy (crtc->bt2100.ramp + size, green, size * sizeof (uint16_t));
-          memcpy (crtc->bt2100.ramp + 2 * size, blue, size * sizeof (uint16_t));
-        }
-    }
+  if (red != crtc->bt2100.ramp)
+    store_bt2100_ramp (crtc, size, red, green, blue);
 
   return TRUE;
+}
+
+/* Adds blob property @prop_id of @object_id set to @data (NULL: no blob) to
+ * @req, unless it holds that already: re-programming the pipeline with the
+ * same values makes amdgpu show a frame without it */
+static gboolean
+add_blob_property (int                fd,
+                   drmModeAtomicReq  *req,
+                   GArray            *blobs,
+                   uint32_t           object_id,
+                   uint32_t           object_type,
+                   uint32_t           prop_id,
+                   const void        *data,
+                   size_t             length)
+{
+  uint64_t current_blob_id;
+  uint32_t blob_id = 0;
+
+  if (!prop_id)
+    return TRUE;
+
+  current_blob_id = get_object_prop_value (fd, object_id, object_type,
+                                           prop_id);
+  if (!data)
+    return current_blob_id == 0 ||
+           drmModeAtomicAddProperty (req, object_id, prop_id, 0) >= 0;
+
+  if (current_blob_id != 0)
+    {
+      drmModePropertyBlobRes *blob = drmModeGetPropertyBlob (fd,
+                                                             current_blob_id);
+      gboolean same = blob && blob->length == length &&
+                      memcmp (blob->data, data, length) == 0;
+
+      drmModeFreePropertyBlob (blob);
+      if (same)
+        return TRUE;
+    }
+
+  if (drmModeCreatePropertyBlob (fd, data, length, &blob_id) != 0)
+    return FALSE;
+  g_array_append_val (blobs, blob_id);
+
+  return drmModeAtomicAddProperty (req, object_id, prop_id, blob_id) >= 0;
+}
+
+/* The ramp in GAMMA_LUT form: @size entries, each the ramp at x^@power */
+static struct drm_color_lut *
+make_gamma_lut (int             lut_size,
+                double          power,
+                int             size,
+                const uint16_t *red,
+                const uint16_t *green,
+                const uint16_t *blue)
+{
+  struct drm_color_lut *lut = g_new0 (struct drm_color_lut, lut_size);
+  int i;
+
+  for (i = 0; i < lut_size; i++)
+    {
+      double x = pow ((double) i / (lut_size - 1), power);
+
+      lut[i] = (struct drm_color_lut) {
+        .red = sample_ramp (size, red, x),
+        .green = sample_ramp (size, green, x),
+        .blue = sample_ramp (size, blue, x),
+      };
+    }
+
+  return lut;
+}
+
+/* Adds the SDR colors mapped to the display's primaries (see
+ * meta_kms_crtc_program_color_pipeline()) to @req */
+static gboolean
+add_sdr_mapping (MetaKmsCrtc       *crtc,
+                 int                fd,
+                 drmModeAtomicReq  *req,
+                 GArray            *blobs,
+                 int                size,
+                 const uint16_t    *red,
+                 const uint16_t    *green,
+                 const uint16_t    *blue)
+{
+  int degamma_size = (int) crtc->color_pipeline.degamma_lut_size;
+  int gamma_size = (int) crtc->color_pipeline.gamma_lut_size;
+  g_autofree struct drm_color_lut *degamma = NULL;
+  g_autofree struct drm_color_lut *gamma = NULL;
+  struct drm_color_ctm ctm;
+  int i;
+
+  degamma = g_new0 (struct drm_color_lut, degamma_size);
+  for (i = 0; i < degamma_size; i++)
+    {
+      double l = pow ((double) i / (degamma_size - 1), SDR_GAMMA);
+      uint16_t v = (uint16_t) (l * 65535.0 + 0.5);
+
+      degamma[i] = (struct drm_color_lut) { .red = v, .green = v, .blue = v };
+    }
+
+  for (i = 0; i < 9; i++)
+    ctm.matrix[i] = to_s31_32 (crtc->color_pipeline.to_display[i]);
+
+  gamma = make_gamma_lut (gamma_size, 1.0 / SDR_GAMMA, size, red, green, blue);
+
+  return add_blob_property (fd, req, blobs, crtc->id, DRM_MODE_OBJECT_CRTC,
+                            crtc->color_pipeline.degamma_lut_prop_id,
+                            degamma, degamma_size * sizeof (*degamma)) &&
+         add_blob_property (fd, req, blobs, crtc->id, DRM_MODE_OBJECT_CRTC,
+                            crtc->color_pipeline.ctm_prop_id,
+                            &ctm, sizeof (ctm)) &&
+         add_blob_property (fd, req, blobs, crtc->id, DRM_MODE_OBJECT_CRTC,
+                            crtc->color_pipeline.gamma_lut_prop_id,
+                            gamma, gamma_size * sizeof (*gamma));
 }
 
 /* The primary plane with a BT.2100 pipeline set, ours or one another
@@ -1138,6 +1331,213 @@ get_plane_with_bt2100_pipeline (MetaKmsCrtc *crtc,
     return primary;
 
   return NULL;
+}
+
+/**
+ * meta_kms_crtc_add_color_state:
+ * @blobs: (element-type uint32_t): the blobs created, to destroy after the
+ *   commit
+ *
+ * Adds what a gamma update with the ramp @red, @green, @blue sets to an
+ * atomic commit, as the legacy path does with separate calls:
+ *
+ * - With the view converted to PQ by the primary plane (see
+ *   meta_kms_crtc_set_bt2100_in_plane()), the plane's color pipeline, the
+ *   ramp in its 3D LUT, and the CRTC's decode, matrix and ramp out.
+ * - Otherwise a plane pipeline set before is taken out, and:
+ *   - with SDR colors mapped to the display's primaries (see
+ *     meta_kms_crtc_set_sdr_to_display()), the CRTC's decode, matrix and
+ *     the ramp after the encode;
+ *   - else the ramp alone, once the output configuration decided against
+ *     mapping (a pipeline another Muffin set is left alone before that, see
+ *     meta_kms_crtc_set_gamma_without_mapping()).
+ *
+ * Call meta_kms_crtc_color_state_committed() once the commit went through.
+ */
+gboolean
+meta_kms_crtc_add_color_state (MetaKmsCrtc       *crtc,
+                               int                fd,
+                               drmModeAtomicReq  *req,
+                               GArray            *blobs,
+                               int                size,
+                               const uint16_t    *red,
+                               const uint16_t    *green,
+                               const uint16_t    *blue,
+                               GError           **error)
+{
+  MetaKmsPlane *set_plane;
+  gboolean added = TRUE;
+
+  g_clear_pointer (&crtc->pending.ramp, g_free);
+  crtc->pending.added = TRUE;
+  crtc->pending.bt2100_plane = NULL;
+  crtc->pending.sdr_mapped = FALSE;
+  crtc->pending.ramp_size = 0;
+
+  if (crtc->bt2100.plane)
+    {
+      if (!add_bt2100_in_plane (crtc, fd, req, blobs, size, red, green, blue,
+                                error))
+        return FALSE;
+
+      crtc->pending.bt2100_plane = crtc->bt2100.plane;
+      if (size > 0 && red)
+        {
+          crtc->pending.ramp = g_new (uint16_t, 3 * size);
+          memcpy (crtc->pending.ramp, red, size * sizeof (uint16_t));
+          memcpy (crtc->pending.ramp + size, green, size * sizeof (uint16_t));
+          memcpy (crtc->pending.ramp + 2 * size, blue, size * sizeof (uint16_t));
+          crtc->pending.ramp_size = size;
+        }
+      return TRUE;
+    }
+
+  /* Before the output configuration decided, a pipeline another Muffin
+   * left stays, with the ramp (see
+   * meta_kms_crtc_keeps_leftover_bt2100_in_plane()) */
+  if (meta_kms_crtc_keeps_leftover_bt2100_in_plane (crtc, fd))
+    {
+      crtc->pending.added = FALSE;
+      return TRUE;
+    }
+
+  set_plane = get_plane_with_bt2100_pipeline (crtc, fd);
+  if (set_plane)
+    {
+      const MetaKmsBt2100Pipeline *pipeline =
+        meta_kms_plane_get_bt2100_pipeline (set_plane);
+
+      added = add_atomic_property (req, meta_kms_plane_get_id (set_plane),
+                                   pipeline->color_pipeline_prop_id, 0);
+    }
+
+  if (crtc->color_pipeline.sdr_to_display)
+    {
+      added = added && add_sdr_mapping (crtc, fd, req, blobs,
+                                        size, red, green, blue);
+      crtc->pending.sdr_mapped = TRUE;
+    }
+  else if (crtc->color_pipeline.decided ||
+           !meta_kms_crtc_supports_color_pipeline (crtc))
+    {
+      int gamma_size = (int) crtc->color_pipeline.gamma_lut_size;
+      g_autofree struct drm_color_lut *gamma = NULL;
+
+      if (gamma_size >= 2)
+        gamma = make_gamma_lut (gamma_size, 1.0, size, red, green, blue);
+
+      added = added &&
+              add_blob_property (fd, req, blobs, crtc->id,
+                                 DRM_MODE_OBJECT_CRTC,
+                                 crtc->color_pipeline.degamma_lut_prop_id,
+                                 NULL, 0) &&
+              add_blob_property (fd, req, blobs, crtc->id,
+                                 DRM_MODE_OBJECT_CRTC,
+                                 crtc->color_pipeline.ctm_prop_id,
+                                 NULL, 0) &&
+              (!gamma ||
+               add_blob_property (fd, req, blobs, crtc->id,
+                                  DRM_MODE_OBJECT_CRTC,
+                                  crtc->color_pipeline.gamma_lut_prop_id,
+                                  gamma, gamma_size * sizeof (*gamma)));
+    }
+  else
+    {
+      /* Undecided: whatever the CRTC has stays */
+      crtc->pending.sdr_mapped = crtc->color_pipeline.programmed;
+    }
+
+  if (!added)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                   "Adding CRTC %u's color state to the commit failed",
+                   crtc->id);
+      return FALSE;
+    }
+
+  return TRUE;
+}
+
+/**
+ * meta_kms_crtc_add_bt2100_in_plane_again:
+ *
+ * For a commit allowed to change modes without a gamma update for the
+ * CRTC: adds the plane color pipeline with the last ramp, if the view is
+ * converted in the plane. amdgpu (display engines before DCN 3.2) rebuilds
+ * every plane of such a commit from the colorops it carries; kernels without
+ * "drm/amd/display: pull colorops into state when recreating a plane" would
+ * otherwise drop the pipeline.
+ */
+gboolean
+meta_kms_crtc_add_bt2100_in_plane_again (MetaKmsCrtc       *crtc,
+                                         int                fd,
+                                         drmModeAtomicReq  *req,
+                                         GArray            *blobs,
+                                         GError           **error)
+{
+  int size = crtc->bt2100.ramp_size;
+  const uint16_t *ramp = crtc->bt2100.ramp;
+
+  if (!crtc->bt2100.plane || crtc->bt2100.programmed_plane != crtc->bt2100.plane)
+    return TRUE;
+
+  return add_bt2100_in_plane (crtc, fd, req, blobs, size,
+                              ramp,
+                              ramp ? ramp + size : NULL,
+                              ramp ? ramp + 2 * size : NULL,
+                              error);
+}
+
+/**
+ * meta_kms_crtc_color_state_committed:
+ *
+ * The commit with the color state added by meta_kms_crtc_add_color_state()
+ * went through: it is the CRTC's now.
+ */
+void
+meta_kms_crtc_color_state_committed (MetaKmsCrtc *crtc)
+{
+  if (!crtc->pending.added)
+    return;
+
+  crtc->pending.added = FALSE;
+  crtc->bt2100.programmed_plane = crtc->pending.bt2100_plane;
+  crtc->bt2100.checked_leftover = TRUE;
+  crtc->color_pipeline.programmed = crtc->pending.sdr_mapped;
+
+  if (crtc->pending.bt2100_plane)
+    {
+      g_free (crtc->bt2100.ramp);
+      crtc->bt2100.ramp = g_steal_pointer (&crtc->pending.ramp);
+      crtc->bt2100.ramp_size = crtc->pending.ramp_size;
+    }
+  g_clear_pointer (&crtc->pending.ramp, g_free);
+}
+
+/**
+ * meta_kms_crtc_color_state_discarded:
+ *
+ * The commit with the color state added by meta_kms_crtc_add_color_state()
+ * failed: the CRTC keeps the state it had.
+ */
+void
+meta_kms_crtc_color_state_discarded (MetaKmsCrtc *crtc)
+{
+  crtc->pending.added = FALSE;
+  g_clear_pointer (&crtc->pending.ramp, g_free);
+}
+
+/**
+ * meta_kms_crtc_destroy_blobs:
+ *
+ * Destroys the blobs an atomic commit was built with (the kernel keeps
+ * its own references to those it took).
+ */
+void
+meta_kms_crtc_destroy_blobs (int     fd,
+                             GArray *blobs)
+{
+  destroy_blobs (fd, blobs);
 }
 
 /**
@@ -1248,6 +1648,7 @@ meta_kms_crtc_finalize (GObject *object)
   g_free (crtc->wanted_gamma.green);
   g_free (crtc->wanted_gamma.blue);
   g_free (crtc->bt2100.ramp);
+  g_free (crtc->pending.ramp);
 
   G_OBJECT_CLASS (meta_kms_crtc_parent_class)->finalize (object);
 }

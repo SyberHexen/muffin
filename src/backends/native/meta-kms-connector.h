@@ -117,6 +117,8 @@ MetaConnectorType meta_kms_connector_get_connector_type (MetaKmsConnector *conne
 
 uint32_t meta_kms_connector_get_id (MetaKmsConnector *connector);
 
+uint32_t meta_kms_connector_get_dpms_prop_id (MetaKmsConnector *connector);
+
 const char * meta_kms_connector_get_name (MetaKmsConnector *connector);
 
 gboolean meta_kms_connector_can_clone (MetaKmsConnector *connector,
