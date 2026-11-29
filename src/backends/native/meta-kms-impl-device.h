@@ -58,6 +58,8 @@ drmModePropertyPtr meta_kms_impl_device_find_property (MetaKmsImplDevice       *
                                                        const char              *prop_name,
                                                        int                     *idx);
 
+gboolean meta_kms_impl_device_has_plane_color_pipelines (MetaKmsImplDevice *impl_device);
+
 int meta_kms_impl_device_get_fd (MetaKmsImplDevice *impl_device);
 
 int meta_kms_impl_device_leak_fd (MetaKmsImplDevice *impl_device);

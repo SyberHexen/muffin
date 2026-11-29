@@ -106,6 +106,32 @@ gboolean meta_kms_crtc_set_gamma_without_mapping (MetaKmsCrtc    *crtc,
                                                   const uint16_t *green,
                                                   const uint16_t *blue);
 
+void meta_kms_crtc_set_bt2100_in_plane (MetaKmsCrtc  *crtc,
+                                        MetaKmsPlane *plane,
+                                        float         sdr_white);
+
+gboolean meta_kms_crtc_wants_bt2100_in_plane (MetaKmsCrtc *crtc);
+
+gboolean meta_kms_crtc_keeps_leftover_bt2100_in_plane (MetaKmsCrtc *crtc,
+                                                       int          fd);
+
+gboolean meta_kms_crtc_is_bt2100_in_plane_programmed (MetaKmsCrtc *crtc);
+
+gboolean meta_kms_crtc_program_bt2100_in_plane (MetaKmsCrtc     *crtc,
+                                                int              fd,
+                                                int              size,
+                                                const uint16_t  *red,
+                                                const uint16_t  *green,
+                                                const uint16_t  *blue,
+                                                GError         **error);
+
+gboolean meta_kms_crtc_reprogram_bt2100_in_plane (MetaKmsCrtc  *crtc,
+                                                  int           fd,
+                                                  GError      **error);
+
+void meta_kms_crtc_clear_bt2100_in_plane (MetaKmsCrtc *crtc,
+                                          int          fd);
+
 int meta_kms_crtc_get_idx (MetaKmsCrtc *crtc);
 
 #endif /* META_KMS_CRTC_H */

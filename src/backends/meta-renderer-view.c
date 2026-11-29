@@ -73,6 +73,11 @@ struct _MetaRendererView
    * primaries: the blit converts the composited BT.709 colors to them */
   gboolean has_to_display;
   float to_display[9];
+
+  /* A BT.2100 view whose plane converts it to PQ (see
+   * meta_output_kms_maps_bt2100_in_hardware()): composited in the SDR
+   * encoding all the way to the output */
+  gboolean pq_in_hardware;
 };
 
 G_DEFINE_TYPE (MetaRendererView, meta_renderer_view,
@@ -154,6 +159,26 @@ meta_renderer_view_set_to_display (MetaRendererView *view,
   clutter_stage_view_invalidate_offscreen_blit_pipeline (CLUTTER_STAGE_VIEW (view));
 }
 
+/**
+ * meta_renderer_view_set_pq_in_hardware: (skip)
+ *
+ * Says the display hardware converts this BT.2100 view to PQ, so a blit
+ * from its offscreen (for a rotation) keeps the SDR encoding.
+ */
+void
+meta_renderer_view_set_pq_in_hardware (MetaRendererView *view,
+                                       gboolean          pq_in_hardware)
+{
+  view->pq_in_hardware = pq_in_hardware;
+  clutter_stage_view_invalidate_offscreen_blit_pipeline (CLUTTER_STAGE_VIEW (view));
+}
+
+gboolean
+meta_renderer_view_is_pq_in_hardware (MetaRendererView *view)
+{
+  return view->pq_in_hardware;
+}
+
 gboolean
 meta_renderer_view_has_to_display (MetaRendererView *view)
 {
@@ -214,8 +239,10 @@ meta_renderer_view_setup_offscreen_blit_pipeline (ClutterStageView *view,
   meta_renderer_view_get_offscreen_transformation_matrix (view, &matrix);
   cogl_pipeline_set_layer_matrix (pipeline, 0, &matrix);
 
-  /* The view was composited in the SDR encoding; the output takes PQ */
-  if (META_RENDERER_VIEW (view)->color_mode == META_OUTPUT_COLOR_MODE_BT2100)
+  /* The view was composited in the SDR encoding; the output takes PQ,
+   * unless the display hardware converts it */
+  if (META_RENDERER_VIEW (view)->color_mode == META_OUTPUT_COLOR_MODE_BT2100 &&
+      !META_RENDERER_VIEW (view)->pq_in_hardware)
     {
       MetaRendererView *renderer_view = META_RENDERER_VIEW (view);
 

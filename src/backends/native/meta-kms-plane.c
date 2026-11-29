@@ -24,7 +24,14 @@
 
 #include <drm_fourcc.h>
 #include <stdio.h>
+#include <string.h>
 
+/* The uapi value, for older libdrm headers */
+#ifndef DRM_MODE_OBJECT_COLOROP
+#define DRM_MODE_OBJECT_COLOROP 0xfafafafa
+#endif
+
+#include "backends/meta-color-transform.h"
 #include "backends/meta-monitor-transform.h"
 #include "backends/native/meta-kms-crtc.h"
 #include "backends/native/meta-kms-impl-device.h"
@@ -60,6 +67,8 @@ struct _MetaKmsPlane
 
   /* cursor plane sizes advertised through the SIZE_HINTS property */
   GArray *cursor_size_hints;
+
+  MetaKmsBt2100Pipeline *bt2100_pipeline;
 
   MetaKmsDevice *device;
 };
@@ -470,6 +479,256 @@ init_size_hints (MetaKmsPlane            *plane,
     }
 }
 
+/* The value of the enum property @prop named @name, or -1 */
+static int64_t
+find_enum_value (drmModePropertyPtr  prop,
+                 const char         *name)
+{
+  int i;
+
+  for (i = 0; i < prop->count_enums; i++)
+    {
+      if (strcmp (prop->enums[i].name, name) == 0)
+        return (int64_t) prop->enums[i].value;
+    }
+
+  return -1;
+}
+
+static const char *
+colorop_role_name (MetaKmsColoropRole role)
+{
+  switch (role)
+    {
+    case META_KMS_COLOROP_ROLE_BYPASS:
+      return "bypass";
+    case META_KMS_COLOROP_ROLE_DECODE:
+      return "decode";
+    case META_KMS_COLOROP_ROLE_SCALE:
+      return "scale";
+    case META_KMS_COLOROP_ROLE_MATRIX:
+      return "matrix";
+    case META_KMS_COLOROP_ROLE_ENCODE:
+      return "encode";
+    case META_KMS_COLOROP_ROLE_LUT3D:
+      return "3D LUT";
+    }
+
+  g_assert_not_reached ();
+}
+
+/*
+ * Reads the colorop @colorop_id into @op and gives it the next role of a
+ * BT.2100 pipeline it can take (@next_role, advanced when taken); any other
+ * operation is bypassed, so needs a BYPASS property. Returns the next
+ * colorop's id, 0 at the end of the chain, or -1 if the pipeline can't be
+ * used.
+ */
+static int64_t
+parse_bt2100_colorop (MetaKmsImplDevice  *impl_device,
+                      uint32_t            colorop_id,
+                      MetaKmsColorop     *op,
+                      MetaKmsColoropRole *next_role)
+{
+  int fd = meta_kms_impl_device_get_fd (impl_device);
+  drmModeObjectProperties *props;
+  const char *type = NULL;
+  int64_t decode_curve = -1;
+  int64_t encode_curve = -1;
+  int64_t next = -1;
+  uint32_t i;
+
+  props = drmModeObjectGetProperties (fd, colorop_id, DRM_MODE_OBJECT_COLOROP);
+  if (!props)
+    return -1;
+
+  *op = (MetaKmsColorop) { .id = colorop_id };
+
+  for (i = 0; i < props->count_props; i++)
+    {
+      drmModePropertyPtr prop;
+
+      prop = drmModeGetProperty (fd, props->props[i]);
+      if (!prop)
+        continue;
+
+      if (strcmp (prop->name, "TYPE") == 0)
+        {
+          int j;
+
+          for (j = 0; j < prop->count_enums; j++)
+            {
+              if (prop->enums[j].value == props->prop_values[i])
+                type = g_intern_string (prop->enums[j].name);
+            }
+        }
+      else if (strcmp (prop->name, "NEXT") == 0)
+        next = (int64_t) props->prop_values[i];
+      else if (strcmp (prop->name, "BYPASS") == 0)
+        op->bypass_prop_id = prop->prop_id;
+      else if (strcmp (prop->name, "CURVE_1D_TYPE") == 0)
+        {
+          op->curve_1d_type_prop_id = prop->prop_id;
+          /* The views' SDR encoding (see meta-color-transform.c) */
+          decode_curve = find_enum_value (prop,
+                                          meta_color_transform_sdr_transfer_is_srgb () ?
+                                          "sRGB EOTF" : "Gamma 2.2");
+          /* 1.0 = 80 nits, so SDR white is a multiple of it */
+          encode_curve = find_enum_value (prop, "PQ 125 Inverse EOTF");
+        }
+      else if (strcmp (prop->name, "MULTIPLIER") == 0)
+        op->multiplier_prop_id = prop->prop_id;
+      else if (strcmp (prop->name, "DATA") == 0)
+        op->data_prop_id = prop->prop_id;
+      else if (strcmp (prop->name, "SIZE") == 0)
+        op->lut3d_size = (uint32_t) props->prop_values[i];
+
+      drmModeFreeProperty (prop);
+    }
+  drmModeFreeObjectProperties (props);
+
+  if (!type)
+    return -1;
+
+  switch (*next_role)
+    {
+    case META_KMS_COLOROP_ROLE_DECODE:
+      if (g_str_equal (type, "1D Curve") && decode_curve >= 0)
+        {
+          op->role = META_KMS_COLOROP_ROLE_DECODE;
+          op->curve_1d_type = decode_curve;
+          *next_role = META_KMS_COLOROP_ROLE_SCALE;
+        }
+      break;
+    case META_KMS_COLOROP_ROLE_SCALE:
+    case META_KMS_COLOROP_ROLE_MATRIX:
+      if (*next_role == META_KMS_COLOROP_ROLE_SCALE &&
+          g_str_equal (type, "Multiplier") && op->multiplier_prop_id)
+        {
+          op->role = META_KMS_COLOROP_ROLE_SCALE;
+          *next_role = META_KMS_COLOROP_ROLE_MATRIX;
+        }
+      else if (g_str_equal (type, "3x4 Matrix") && op->data_prop_id)
+        {
+          op->role = META_KMS_COLOROP_ROLE_MATRIX;
+          *next_role = META_KMS_COLOROP_ROLE_ENCODE;
+        }
+      break;
+    case META_KMS_COLOROP_ROLE_ENCODE:
+      if (g_str_equal (type, "1D Curve") && encode_curve >= 0)
+        {
+          op->role = META_KMS_COLOROP_ROLE_ENCODE;
+          op->curve_1d_type = encode_curve;
+          *next_role = META_KMS_COLOROP_ROLE_LUT3D;
+        }
+      break;
+    case META_KMS_COLOROP_ROLE_LUT3D:
+      /* In PQ, after the encode (as a shaper) */
+      if (g_str_equal (type, "3D LUT") && op->data_prop_id &&
+          op->lut3d_size >= 2)
+        {
+          op->role = META_KMS_COLOROP_ROLE_LUT3D;
+          *next_role = META_KMS_COLOROP_ROLE_BYPASS;
+        }
+      break;
+    case META_KMS_COLOROP_ROLE_BYPASS:
+      break;
+    }
+
+  if (op->role != META_KMS_COLOROP_ROLE_LUT3D)
+    op->lut3d_size = 0;
+
+  if (op->role == META_KMS_COLOROP_ROLE_BYPASS && !op->bypass_prop_id)
+    return -1;
+
+  return next;
+}
+
+static MetaKmsBt2100Pipeline *
+parse_bt2100_pipeline (MetaKmsImplDevice *impl_device,
+                       uint32_t           first_colorop_id)
+{
+  g_autofree MetaKmsBt2100Pipeline *pipeline = NULL;
+  MetaKmsColoropRole next_role = META_KMS_COLOROP_ROLE_DECODE;
+  int64_t colorop_id = first_colorop_id;
+
+  pipeline = g_new0 (MetaKmsBt2100Pipeline, 1);
+
+  while (colorop_id > 0)
+    {
+      if (pipeline->n_ops == META_KMS_MAX_COLOROPS)
+        return NULL;
+
+      colorop_id = parse_bt2100_colorop (impl_device, (uint32_t) colorop_id,
+                                         &pipeline->ops[pipeline->n_ops],
+                                         &next_role);
+      if (colorop_id < 0)
+        return NULL;
+
+      pipeline->n_ops++;
+    }
+
+  /* Every role taken: the 3D LUT too, as the gamma ramp (Night Light)
+   * can't be applied otherwise */
+  if (next_role != META_KMS_COLOROP_ROLE_BYPASS)
+    return NULL;
+
+  return g_steal_pointer (&pipeline);
+}
+
+static void
+init_color_pipelines (MetaKmsPlane            *plane,
+                      MetaKmsImplDevice       *impl_device,
+                      drmModeObjectProperties *drm_plane_props)
+{
+  drmModePropertyPtr prop;
+  int idx;
+  int i;
+
+  if (plane->type != META_KMS_PLANE_TYPE_PRIMARY)
+    return;
+
+  prop = meta_kms_impl_device_find_property (impl_device, drm_plane_props,
+                                             "COLOR_PIPELINE", &idx);
+  if (!prop)
+    return;
+
+  /* The first that fits; value 0 is "Bypass", the others the first
+   * colorop of each pipeline */
+  for (i = 0; i < prop->count_enums && !plane->bt2100_pipeline; i++)
+    {
+      if (prop->enums[i].value == 0)
+        continue;
+
+      plane->bt2100_pipeline =
+        parse_bt2100_pipeline (impl_device, (uint32_t) prop->enums[i].value);
+    }
+
+  if (plane->bt2100_pipeline)
+    {
+      MetaKmsBt2100Pipeline *pipeline = plane->bt2100_pipeline;
+      g_autoptr (GString) ops = g_string_new (NULL);
+
+      pipeline->color_pipeline_prop_id = drm_plane_props->props[idx];
+      pipeline->color_pipeline = pipeline->ops[0].id;
+
+      for (i = 0; i < pipeline->n_ops; i++)
+        g_string_append_printf (ops, "%s%u %s", i ? ", " : "",
+                                pipeline->ops[i].id,
+                                colorop_role_name (pipeline->ops[i].role));
+      g_message ("Plane %u converts BT.2100 views with color pipeline %u (%s)",
+                 plane->id, (uint32_t) pipeline->color_pipeline, ops->str);
+    }
+
+  drmModeFreeProperty (prop);
+}
+
+const MetaKmsBt2100Pipeline *
+meta_kms_plane_get_bt2100_pipeline (MetaKmsPlane *plane)
+{
+  return plane->bt2100_pipeline;
+}
+
 MetaKmsPlane *
 meta_kms_plane_new (MetaKmsPlaneType         type,
                     MetaKmsImplDevice       *impl_device,
@@ -487,6 +746,7 @@ meta_kms_plane_new (MetaKmsPlaneType         type,
   init_rotations (plane, impl_device, drm_plane_props);
   init_formats (plane, impl_device, drm_plane, drm_plane_props);
   init_size_hints (plane, impl_device, drm_plane_props);
+  init_color_pipelines (plane, impl_device, drm_plane_props);
 
   return plane;
 }
@@ -528,6 +788,7 @@ meta_kms_plane_finalize (GObject *object)
 
   g_hash_table_destroy (plane->formats_modifiers);
   g_array_free (plane->cursor_size_hints, TRUE);
+  g_free (plane->bt2100_pipeline);
 
   G_OBJECT_CLASS (meta_kms_plane_parent_class)->finalize (object);
 }
