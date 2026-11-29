@@ -38,6 +38,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/dma-buf.h>
 #include <time.h>
 #include <unistd.h>
 #include <xf86drm.h>
@@ -178,7 +179,8 @@ meta_wayland_sync_point_release (MetaWaylandSyncPoint *sync_point,
 
   if (buffer && buffer->type == META_WAYLAND_BUFFER_TYPE_DMA_BUF &&
       buffer->dma_buf.dma_buf)
-    sync_fd = meta_wayland_dma_buf_export_sync_file (buffer->dma_buf.dma_buf);
+    sync_fd = meta_wayland_dma_buf_export_sync_file (buffer->dma_buf.dma_buf,
+                                                     DMA_BUF_SYNC_WRITE);
 
   if (sync_fd >= 0)
     {
