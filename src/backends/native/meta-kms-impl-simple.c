@@ -1204,7 +1204,7 @@ typedef struct _AtomicCrtc
   /* A page flip of the CRTC is in flight or waiting to be retried, since
    * then; 0 if none */
   int64_t flip_issued_us;
-  guint source_id;
+  GSource *source; /* in the impl context */
 
   /* A gamma update waiting to go with the next page flip, or a commit of
    * its own (see store_atomic_crtc_color()) */
@@ -1227,7 +1227,11 @@ atomic_crtc_free (gpointer data)
 {
   AtomicCrtc *ac = data;
 
-  g_clear_handle_id (&ac->source_id, g_source_remove);
+  if (ac->source)
+    {
+      g_source_destroy (ac->source);
+      g_clear_pointer (&ac->source, g_source_unref);
+    }
   if (ac->fb_id && ac->fb_id != ac->committed_fb_id)
     drmModeRmFB (ac->adev->fd, ac->fb_id);
   g_free (ac->color_ramp);
@@ -1553,7 +1557,7 @@ atomic_cursor_commit_timeout (gpointer user_data)
   int64_t frame_us;
   int ret;
 
-  ac->source_id = 0;
+  g_clear_pointer (&ac->source, g_source_unref);
   if ((!ac->dirty && !ac->color_dirty) || ac->adev->disabled)
     return G_SOURCE_REMOVE;
 
@@ -1651,7 +1655,7 @@ schedule_atomic_cursor_commit_after (MetaKmsImplSimple *impl_simple,
   guint delay_ms = min_delay_ms;
   AtomicCommitData *data;
 
-  if (ac->source_id)
+  if (ac->source)
     return;
 
   if (ac->last_flip_us && now_us - ac->last_flip_us < 3 * frame_us)
@@ -1660,9 +1664,10 @@ schedule_atomic_cursor_commit_after (MetaKmsImplSimple *impl_simple,
   data = g_new0 (AtomicCommitData, 1);
   data->impl_simple = impl_simple;
   data->ac = ac;
-  ac->source_id = g_timeout_add_full (G_PRIORITY_DEFAULT, delay_ms,
-                                      atomic_cursor_commit_timeout,
-                                      data, g_free);
+  ac->source = g_timeout_source_new (delay_ms);
+  g_source_set_callback (ac->source, atomic_cursor_commit_timeout,
+                         data, g_free);
+  g_source_attach (ac->source, g_main_context_get_thread_default ());
 }
 
 static void

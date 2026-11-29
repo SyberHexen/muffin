@@ -24,6 +24,8 @@
 
 #include "backends/native/meta-kms-types.h"
 
+MetaKms * meta_kms_device_get_kms (MetaKmsDevice *device);
+
 MetaKmsImplDevice * meta_kms_device_get_impl_device (MetaKmsDevice *device);
 
 MetaKmsResourceChanges meta_kms_device_update_states_in_impl (MetaKmsDevice *device);

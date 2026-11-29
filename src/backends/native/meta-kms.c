@@ -30,9 +30,14 @@
 #include "backends/native/meta-udev.h"
 #include "cogl/cogl.h"
 
+#include <gio/gio.h>
+
 #include <errno.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -54,9 +59,13 @@
  * runs in. It uses the main GLib main loop and main context and always runs in
  * the main thread.
  *
- * The impl context is where all underlying API is being executed. While in the
- * current state, it always runs in the main thread, the aim is to be able to
- * execute the impl context in a dedicated thread.
+ * The impl context is where all underlying API is being executed. It runs in
+ * a thread of its own, at real-time priority when that's allowed, so that
+ * page flips are handled and committed in time whatever the main thread is
+ * busy with (MUFFIN_DEBUG_KMS_THREAD=0 runs it in the main thread). The main
+ * context hands it tasks and waits for them (meta_kms_run_impl_task_sync()),
+ * and it hands the main context callbacks (meta_kms_queue_callback()). KMS
+ * object state the main context reads is only changed in tasks it waits for.
  *
  * The public facing MetaKms API is always assumed to be executed from the main
  * context.
@@ -176,12 +185,28 @@ struct _MetaKms
   gboolean in_impl_task;
   gboolean waiting_for_impl_task;
 
+  /* The impl context's thread; NULL when it runs in the main thread */
+  GThread *impl_thread;
+  GMainContext *impl_context;
+  GMainLoop *impl_loop;
+  GMutex task_mutex;
+  GCond task_cond;
+
+  /* Real-time scheduling of the impl thread, through RealtimeKit; left off
+   * while something in it may take long without sleeping */
+  GDBusConnection *rtkit_bus;
+  uint32_t realtime_priority;
+  int realtime_inhibitors;
+
   GList *devices;
 
   gboolean last_frames_kept;
 
   MetaKmsUpdate *pending_update;
 
+  /* Queued in the impl context, called in the main one */
+  GMutex callbacks_mutex;
+  GCond callbacks_cond;
   GList *pending_callbacks;
   guint callback_source_id;
 };
@@ -220,10 +245,22 @@ meta_kms_process_update_in_impl (MetaKmsImpl  *impl,
                                  GError      **error)
 {
   g_autoptr (MetaKmsUpdate) update = user_data;
+  MetaKms *kms = meta_kms_impl_get_kms (impl);
   MetaKmsFeedback *feedback;
+  gboolean sets_modes;
+
+  /* A mode set (or a connector property, committed with one) can take the
+   * drivers longer than a real-time thread may run without sleeping */
+  sets_modes = meta_kms_update_get_mode_sets (update) ||
+               meta_kms_update_get_connector_properties (update);
+  if (sets_modes)
+    meta_kms_inhibit_realtime_in_impl (kms);
 
   feedback = meta_kms_impl_process_update (impl, update);
-  meta_kms_predict_states_in_impl (meta_kms_impl_get_kms (impl), update);
+  meta_kms_predict_states_in_impl (kms, update);
+
+  if (sets_modes)
+    meta_kms_uninhibit_realtime_in_impl (kms);
 
   return feedback;
 }
@@ -276,15 +313,26 @@ meta_kms_callback_data_free (MetaKmsCallbackData *callback_data)
   g_slice_free (MetaKmsCallbackData, callback_data);
 }
 
+/* Calls the callbacks queued so far; @source_done when called by their
+ * source, otherwise it's removed (until the next one is queued) */
 static int
-flush_callbacks (MetaKms *kms)
+flush_callbacks (MetaKms  *kms,
+                 gboolean  source_done)
 {
-  GList *l;
+  GList *callbacks, *l;
   int callback_count = 0;
 
   meta_assert_not_in_kms_impl (kms);
 
-  for (l = kms->pending_callbacks; l; l = l->next)
+  g_mutex_lock (&kms->callbacks_mutex);
+  callbacks = g_steal_pointer (&kms->pending_callbacks);
+  if (source_done)
+    kms->callback_source_id = 0;
+  else
+    g_clear_handle_id (&kms->callback_source_id, g_source_remove);
+  g_mutex_unlock (&kms->callbacks_mutex);
+
+  for (l = callbacks; l; l = l->next)
     {
       MetaKmsCallbackData *callback_data = l->data;
 
@@ -293,8 +341,7 @@ flush_callbacks (MetaKms *kms)
       callback_count++;
     }
 
-  g_list_free (kms->pending_callbacks);
-  kms->pending_callbacks = NULL;
+  g_list_free (callbacks);
 
   return callback_count;
 }
@@ -304,9 +351,8 @@ callback_idle (gpointer user_data)
 {
   MetaKms *kms = user_data;
 
-  flush_callbacks (kms);
+  flush_callbacks (kms, TRUE);
 
-  kms->callback_source_id = 0;
   return G_SOURCE_REMOVE;
 }
 
@@ -324,21 +370,77 @@ meta_kms_queue_callback (MetaKms         *kms,
     .user_data = user_data,
     .user_data_destroy = user_data_destroy,
   };
+  g_mutex_lock (&kms->callbacks_mutex);
   kms->pending_callbacks = g_list_append (kms->pending_callbacks,
                                           callback_data);
+  /* In the main context, from either thread */
   if (!kms->callback_source_id)
     kms->callback_source_id = g_idle_add (callback_idle, kms);
+  g_cond_broadcast (&kms->callbacks_cond);
+  g_mutex_unlock (&kms->callbacks_mutex);
+}
+
+gboolean
+meta_kms_has_impl_thread (MetaKms *kms)
+{
+  return kms->impl_thread != NULL;
+}
+
+/* Waits up to @timeout_us for the impl thread to queue a callback (a page
+ * flip handled, say); TRUE if there is one */
+gboolean
+meta_kms_wait_for_callbacks (MetaKms *kms,
+                             int64_t  timeout_us)
+{
+  int64_t end_time = g_get_monotonic_time () + timeout_us;
+  gboolean queued;
+
+  meta_assert_not_in_kms_impl (kms);
+
+  g_mutex_lock (&kms->callbacks_mutex);
+  while (!kms->pending_callbacks &&
+         g_cond_wait_until (&kms->callbacks_cond, &kms->callbacks_mutex,
+                            end_time))
+    ;
+  queued = kms->pending_callbacks != NULL;
+  g_mutex_unlock (&kms->callbacks_mutex);
+
+  return queued;
 }
 
 int
 meta_kms_flush_callbacks (MetaKms *kms)
 {
-  int callback_count;
+  return flush_callbacks (kms, FALSE);
+}
 
-  callback_count = flush_callbacks (kms);
-  g_clear_handle_id (&kms->callback_source_id, g_source_remove);
+typedef struct _MetaKmsImplTask
+{
+  MetaKms *kms;
+  MetaKmsImplTaskFunc func;
+  gpointer user_data;
+  GError **error;
 
-  return callback_count;
+  gpointer ret;
+  gboolean done;
+} MetaKmsImplTask;
+
+static gboolean
+run_impl_task_in_thread (gpointer user_data)
+{
+  MetaKmsImplTask *task = user_data;
+  MetaKms *kms = task->kms;
+  gpointer ret;
+
+  ret = task->func (kms->impl, task->user_data, task->error);
+
+  g_mutex_lock (&kms->task_mutex);
+  task->ret = ret;
+  task->done = TRUE;
+  g_cond_broadcast (&kms->task_cond);
+  g_mutex_unlock (&kms->task_mutex);
+
+  return G_SOURCE_REMOVE;
 }
 
 gpointer
@@ -348,6 +450,38 @@ meta_kms_run_impl_task_sync (MetaKms              *kms,
                              GError              **error)
 {
   gpointer ret;
+
+  if (kms->impl_thread)
+    {
+      MetaKmsImplTask task = {
+        .kms = kms,
+        .func = func,
+        .user_data = user_data,
+        .error = error,
+      };
+      GSource *source;
+
+      /* A task of a task */
+      if (g_thread_self () == kms->impl_thread)
+        return func (kms->impl, user_data, error);
+
+      kms->waiting_for_impl_task = TRUE;
+
+      source = g_idle_source_new ();
+      g_source_set_priority (source, G_PRIORITY_HIGH);
+      g_source_set_callback (source, run_impl_task_in_thread, &task, NULL);
+      g_source_attach (source, kms->impl_context);
+      g_source_unref (source);
+
+      g_mutex_lock (&kms->task_mutex);
+      while (!task.done)
+        g_cond_wait (&kms->task_cond, &kms->task_mutex);
+      g_mutex_unlock (&kms->task_mutex);
+
+      kms->waiting_for_impl_task = FALSE;
+
+      return task.ret;
+    }
 
   kms->in_impl_task = TRUE;
   kms->waiting_for_impl_task = TRUE;
@@ -610,6 +744,9 @@ meta_kms_register_fd_in_impl (MetaKms             *kms,
 gboolean
 meta_kms_in_impl_task (MetaKms *kms)
 {
+  if (kms->impl_thread)
+    return g_thread_self () == kms->impl_thread;
+
   return kms->in_impl_task;
 }
 
@@ -630,8 +767,13 @@ meta_kms_update_states_in_impl (MetaKms *kms)
 
   meta_assert_in_kms_impl (kms);
 
+  /* Probing connectors (reading EDIDs) can take long */
+  meta_kms_inhibit_realtime_in_impl (kms);
+
   for (l = kms->devices; l; l = l->next)
     changes |= meta_kms_device_update_states_in_impl (l->data);
+
+  meta_kms_uninhibit_realtime_in_impl (kms);
 
   return changes;
 }
@@ -720,6 +862,230 @@ meta_kms_create_device (MetaKms            *kms,
   return device;
 }
 
+static gboolean
+get_rtkit_property (GDBusConnection  *bus,
+                    const char       *name,
+                    GVariant        **value)
+{
+  g_autoptr (GVariant) reply = NULL;
+
+  reply = g_dbus_connection_call_sync (bus,
+                                       "org.freedesktop.RealtimeKit1",
+                                       "/org/freedesktop/RealtimeKit1",
+                                       "org.freedesktop.DBus.Properties",
+                                       "Get",
+                                       g_variant_new ("(ss)",
+                                                      "org.freedesktop.RealtimeKit1",
+                                                      name),
+                                       G_VARIANT_TYPE ("(v)"),
+                                       G_DBUS_CALL_FLAGS_NONE,
+                                       -1, NULL, NULL);
+  if (!reply)
+    return FALSE;
+
+  g_variant_get (reply, "(v)", value);
+  return TRUE;
+}
+
+/* The impl thread, for the CPU time limit's signal handler */
+static pid_t realtime_thread_tid;
+static volatile sig_atomic_t realtime_thread_stalled;
+
+/* The impl thread ran past the soft limit of real-time CPU time without
+ * sleeping: it stalls, or something takes the drivers far longer than it
+ * should. Take it off real-time scheduling before the hard limit has the
+ * kernel kill Muffin. (Async-signal-safe.) */
+static void
+on_cpu_time_limit (int signum)
+{
+  struct sched_param param = { 0 };
+
+  /* RealtimeKit sets SCHED_RESET_ON_FORK, which the thread may not clear */
+  if (realtime_thread_tid > 0)
+    syscall (SYS_sched_setscheduler, realtime_thread_tid,
+             SCHED_OTHER | SCHED_RESET_ON_FORK, &param);
+  realtime_thread_stalled = 1;
+}
+
+static gboolean
+request_realtime (MetaKms  *kms,
+                  GError  **error)
+{
+  g_autoptr (GVariant) reply = NULL;
+
+  reply = g_dbus_connection_call_sync (kms->rtkit_bus,
+                                       "org.freedesktop.RealtimeKit1",
+                                       "/org/freedesktop/RealtimeKit1",
+                                       "org.freedesktop.RealtimeKit1",
+                                       "MakeThreadRealtime",
+                                       g_variant_new ("(tu)",
+                                                      (guint64) realtime_thread_tid,
+                                                      kms->realtime_priority),
+                                       NULL,
+                                       G_DBUS_CALL_FLAGS_NONE,
+                                       -1, NULL, error);
+  return reply != NULL;
+}
+
+/**
+ * meta_kms_inhibit_realtime_in_impl:
+ *
+ * Takes the impl thread off real-time scheduling until
+ * meta_kms_uninhibit_realtime_in_impl(), around work that may take long
+ * without sleeping (a mode set): a real-time thread doing that for longer
+ * than RealtimeKit's limit gets Muffin killed.
+ */
+void
+meta_kms_inhibit_realtime_in_impl (MetaKms *kms)
+{
+  struct sched_param param = { 0 };
+
+  meta_assert_in_kms_impl (kms);
+
+  if (!kms->rtkit_bus || kms->realtime_inhibitors++ > 0)
+    return;
+
+  /* RealtimeKit sets SCHED_RESET_ON_FORK, which the thread may not clear */
+  if (sched_setscheduler (0, SCHED_OTHER | SCHED_RESET_ON_FORK, &param) != 0)
+    g_warning ("KMS thread can't leave real-time scheduling: %s",
+               g_strerror (errno));
+}
+
+void
+meta_kms_uninhibit_realtime_in_impl (MetaKms *kms)
+{
+  g_autoptr (GError) error = NULL;
+
+  meta_assert_in_kms_impl (kms);
+
+  if (!kms->rtkit_bus)
+    return;
+
+  g_return_if_fail (kms->realtime_inhibitors > 0);
+  if (--kms->realtime_inhibitors > 0)
+    return;
+
+  if (realtime_thread_stalled)
+    {
+      g_warning ("KMS thread stalled: no real-time priority from now on");
+      g_clear_object (&kms->rtkit_bus);
+      return;
+    }
+
+  if (!request_realtime (kms, &error))
+    g_warning ("KMS thread lost its real-time priority: %s", error->message);
+}
+
+/* Has RealtimeKit give the impl thread real-time scheduling (the highest
+ * priority it allows), as the process may not set it itself */
+static void
+make_thread_realtime (MetaKms *kms)
+{
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GDBusConnection) bus = NULL;
+  g_autoptr (GVariant) max_priority = NULL;
+  g_autoptr (GVariant) max_rttime = NULL;
+  struct sigaction action = { 0 };
+  struct rlimit rlimit;
+  int64_t rttime_max;
+
+  bus = g_bus_get_sync (G_BUS_TYPE_SYSTEM, NULL, &error);
+  if (!bus)
+    {
+      g_warning ("KMS thread stays at normal priority: %s", error->message);
+      return;
+    }
+
+  if (!get_rtkit_property (bus, "MaxRealtimePriority", &max_priority) ||
+      !get_rtkit_property (bus, "RTTimeUSecMax", &max_rttime) ||
+      !g_variant_is_of_type (max_priority, G_VARIANT_TYPE_INT32) ||
+      !g_variant_is_of_type (max_rttime, G_VARIANT_TYPE_INT64))
+    {
+      g_warning ("KMS thread stays at normal priority: no RealtimeKit");
+      return;
+    }
+
+  /* RealtimeKit only serves processes limiting how long a real-time thread
+   * may run without sleeping (the hard limit, at which the kernel kills the
+   * process). The soft limit, at half of it, warns first (SIGXCPU): the
+   * thread then goes off real-time scheduling. */
+  rttime_max = g_variant_get_int64 (max_rttime);
+  action.sa_handler = on_cpu_time_limit;
+  sigemptyset (&action.sa_mask);
+  action.sa_flags = SA_RESTART;
+  if (sigaction (SIGXCPU, &action, NULL) != 0)
+    {
+      g_warning ("KMS thread stays at normal priority: %s",
+                 g_strerror (errno));
+      return;
+    }
+
+  rlimit.rlim_cur = rttime_max / 2;
+  rlimit.rlim_max = rttime_max;
+  if (setrlimit (RLIMIT_RTTIME, &rlimit) != 0)
+    {
+      g_warning ("KMS thread stays at normal priority: %s",
+                 g_strerror (errno));
+      return;
+    }
+
+  realtime_thread_tid = syscall (SYS_gettid);
+  kms->rtkit_bus = g_steal_pointer (&bus);
+  kms->realtime_priority = MAX (g_variant_get_int32 (max_priority), 1);
+
+  if (!request_realtime (kms, &error))
+    {
+      g_warning ("KMS thread stays at normal priority: %s", error->message);
+      g_clear_object (&kms->rtkit_bus);
+      return;
+    }
+
+  g_message ("KMS thread runs at real-time priority %u",
+             kms->realtime_priority);
+}
+
+static gpointer
+impl_thread_func (gpointer user_data)
+{
+  MetaKms *kms = user_data;
+
+  g_main_context_push_thread_default (kms->impl_context);
+
+  make_thread_realtime (kms);
+  g_main_loop_run (kms->impl_loop);
+  g_clear_object (&kms->rtkit_bus);
+
+  g_main_context_pop_thread_default (kms->impl_context);
+
+  return NULL;
+}
+
+static void
+start_impl_thread (MetaKms *kms)
+{
+  if (g_strcmp0 (g_getenv ("MUFFIN_DEBUG_KMS_THREAD"), "0") == 0)
+    {
+      g_message ("KMS runs in the main thread (MUFFIN_DEBUG_KMS_THREAD=0)");
+      return;
+    }
+
+  kms->impl_context = g_main_context_new ();
+  kms->impl_loop = g_main_loop_new (kms->impl_context, FALSE);
+  kms->impl_thread = g_thread_new ("KMS thread", impl_thread_func, kms);
+}
+
+static void
+stop_impl_thread (MetaKms *kms)
+{
+  if (!kms->impl_thread)
+    return;
+
+  g_main_loop_quit (kms->impl_loop);
+  g_thread_join (g_steal_pointer (&kms->impl_thread));
+  g_clear_pointer (&kms->impl_loop, g_main_loop_unref);
+  g_clear_pointer (&kms->impl_context, g_main_context_unref);
+}
+
 MetaKms *
 meta_kms_new (MetaBackend  *backend,
               GError      **error)
@@ -736,6 +1102,8 @@ meta_kms_new (MetaBackend  *backend,
       g_object_unref (kms);
       return NULL;
     }
+
+  start_impl_thread (kms);
 
   kms->hotplug_handler_id =
     g_signal_connect (udev, "hotplug", G_CALLBACK (on_udev_hotplug), kms);
@@ -763,13 +1131,20 @@ meta_kms_finalize (GObject *object)
   if (exiting_kms == kms)
     exiting_kms = NULL;
 
+  g_list_free_full (kms->devices, g_object_unref);
+
+  stop_impl_thread (kms);
+
   for (l = kms->pending_callbacks; l; l = l->next)
     meta_kms_callback_data_free (l->data);
   g_list_free (kms->pending_callbacks);
 
   g_clear_handle_id (&kms->callback_source_id, g_source_remove);
 
-  g_list_free_full (kms->devices, g_object_unref);
+  g_mutex_clear (&kms->task_mutex);
+  g_cond_clear (&kms->task_cond);
+  g_mutex_clear (&kms->callbacks_mutex);
+  g_cond_clear (&kms->callbacks_cond);
 
   g_clear_signal_handler (&kms->hotplug_handler_id, udev);
   g_clear_signal_handler (&kms->removed_handler_id, udev);
@@ -780,6 +1155,10 @@ meta_kms_finalize (GObject *object)
 static void
 meta_kms_init (MetaKms *kms)
 {
+  g_mutex_init (&kms->task_mutex);
+  g_cond_init (&kms->task_cond);
+  g_mutex_init (&kms->callbacks_mutex);
+  g_cond_init (&kms->callbacks_cond);
 }
 
 static void

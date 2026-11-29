@@ -65,7 +65,8 @@ meta_kms_page_flip_data_new (MetaKmsImpl                   *impl,
 MetaKmsPageFlipData *
 meta_kms_page_flip_data_ref (MetaKmsPageFlipData *page_flip_data)
 {
-  page_flip_data->ref_count++;
+  /* Taken in the impl context, dropped in the main one too */
+  g_atomic_int_inc (&page_flip_data->ref_count);
 
   return page_flip_data;
 }
@@ -73,9 +74,7 @@ meta_kms_page_flip_data_ref (MetaKmsPageFlipData *page_flip_data)
 void
 meta_kms_page_flip_data_unref (MetaKmsPageFlipData *page_flip_data)
 {
-  page_flip_data->ref_count--;
-
-  if (page_flip_data->ref_count == 0)
+  if (g_atomic_int_dec_and_test (&page_flip_data->ref_count))
     {
       g_clear_error (&page_flip_data->error);
       g_free (page_flip_data);
