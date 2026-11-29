@@ -48,6 +48,7 @@
 #include "cogl1-context.h"
 #include "cogl-gtype-private.h"
 #include "winsys/cogl-winsys-private.h"
+#include "driver/gl/cogl-util-gl-private.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -639,4 +640,74 @@ gboolean
 cogl_context_is_hardware_accelerated (CoglContext *context)
 {
   return context->driver_vtable->is_hardware_accelerated (context);
+}
+
+#ifndef GL_TIMESTAMP
+#define GL_TIMESTAMP 0x8E28
+#endif
+#ifndef GL_QUERY_RESULT
+#define GL_QUERY_RESULT 0x8866
+#endif
+#ifndef GL_QUERY_RESULT_AVAILABLE
+#define GL_QUERY_RESULT_AVAILABLE 0x8867
+#endif
+
+struct _CoglTimestampQuery
+{
+  GLuint id;
+};
+
+CoglTimestampQuery *
+_cogl_context_create_timestamp_query (CoglContext *context)
+{
+  CoglTimestampQuery *query = g_new0 (CoglTimestampQuery, 1);
+
+  GE (context, glGenQueries (1, &query->id));
+  GE (context, glQueryCounter (query->id, GL_TIMESTAMP));
+
+  return query;
+}
+
+gboolean
+cogl_context_timestamp_query_is_available (CoglContext        *context,
+                                           CoglTimestampQuery *query)
+{
+  GLint available = 0;
+
+  GE (context, glGetQueryObjectiv (query->id, GL_QUERY_RESULT_AVAILABLE,
+                                   &available));
+  return available != 0;
+}
+
+int64_t
+cogl_context_timestamp_query_get_time_ns (CoglContext        *context,
+                                          CoglTimestampQuery *query)
+{
+  GLuint64 time_ns = 0;
+
+  GE (context, glGetQueryObjectui64v (query->id, GL_QUERY_RESULT, &time_ns));
+  return (int64_t) time_ns;
+}
+
+void
+cogl_context_timestamp_query_free (CoglContext        *context,
+                                   CoglTimestampQuery *query)
+{
+  if (!query)
+    return;
+
+  GE (context, glDeleteQueries (1, &query->id));
+  g_free (query);
+}
+
+int64_t
+cogl_context_get_gpu_time_ns (CoglContext *context)
+{
+  GLint64 time_ns = 0;
+
+  g_return_val_if_fail (cogl_has_feature (context,
+                                          COGL_FEATURE_ID_TIMESTAMP_QUERY), 0);
+
+  GE (context, glGetInteger64v (GL_TIMESTAMP, &time_ns));
+  return (int64_t) time_ns;
 }

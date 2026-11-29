@@ -1384,6 +1384,18 @@ COGL_EXPORT void
 cogl_framebuffer_finish (CoglFramebuffer *framebuffer);
 
 /**
+ * cogl_framebuffer_create_timestamp_query:
+ *
+ * Has the GPU record its time once it has done what was drawn so far to
+ * @framebuffer (and anything submitted before), without waiting for it.
+ *
+ * Returns: (transfer full) (nullable): the query, or %NULL without
+ *   %COGL_FEATURE_ID_TIMESTAMP_QUERY
+ */
+COGL_EXPORT CoglTimestampQuery *
+cogl_framebuffer_create_timestamp_query (CoglFramebuffer *framebuffer);
+
+/**
  * cogl_framebuffer_read_pixels_into_bitmap:
  * @framebuffer: A #CoglFramebuffer
  * @x: The x position to read from
