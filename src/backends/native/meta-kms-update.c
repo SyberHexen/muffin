@@ -185,6 +185,13 @@ meta_kms_update_assign_plane (MetaKmsUpdate          *update,
   return plane_assignment;
 }
 
+void
+meta_kms_plane_assignment_set_color (MetaKmsPlaneAssignment *plane_assignment,
+                                     MetaKmsPlaneColor       color)
+{
+  plane_assignment->color = color;
+}
+
 MetaKmsPlaneAssignment *
 meta_kms_update_unassign_plane (MetaKmsUpdate *update,
                                 MetaKmsCrtc   *crtc,

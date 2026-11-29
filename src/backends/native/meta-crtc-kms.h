@@ -37,9 +37,9 @@ gboolean meta_crtc_kms_is_transform_handled (MetaCrtc             *crtc,
 void meta_crtc_kms_apply_transform (MetaCrtc               *crtc,
                                     MetaKmsPlaneAssignment *kms_plane_assignment);
 
-void meta_crtc_kms_assign_primary_plane (MetaCrtc      *crtc,
-                                         uint32_t       fb_id,
-                                         MetaKmsUpdate *kms_update);
+MetaKmsPlaneAssignment * meta_crtc_kms_assign_primary_plane (MetaCrtc      *crtc,
+                                                              uint32_t       fb_id,
+                                                              MetaKmsUpdate *kms_update);
 
 void meta_crtc_kms_set_mode (MetaCrtc      *crtc,
                              MetaKmsUpdate *kms_update);

@@ -27,6 +27,10 @@
 #include "backends/meta-cursor-renderer.h"
 #include "backends/meta-logical-monitor.h"
 #include "backends/meta-renderer-view.h"
+#include "backends/native/meta-crtc-kms.h"
+#include "backends/native/meta-drm-buffer.h"
+#include "backends/native/meta-kms-crtc.h"
+#include "backends/native/meta-kms-device.h"
 #include "backends/native/meta-renderer-native.h"
 #include "compositor/meta-surface-actor-wayland.h"
 #include "meta/prefs.h"
@@ -214,8 +218,10 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
           MetaWaylandSurface *old_candidate = view_candidate->surface;
           MetaWaylandSurface *new_candidate = NULL;
           MetaCrtc *crtc = NULL;
+          gboolean pq_in_hardware = FALSE;
+          gboolean scanout_pq = FALSE;
           MetaRectangle view_layout;
-          MetaWindowActor *window_actor;
+          MetaWindowActor *window_actor = NULL;
           MetaWindow *window;
           CoglFramebuffer *framebuffer;
           CoglOnscreen *onscreen;
@@ -326,14 +332,29 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
             goto reconcile;
 
           /* An output whose plane converts its view to PQ shows a client
-           * buffer through that conversion, which suits SDR content only,
-           * and a legacy page flip can't change the plane's half float
-           * format: scanout there needs atomic flips that set the pipeline
-           * per buffer. */
-          reason = "plane converts the view to PQ";
-          if (META_IS_RENDERER_VIEW (stage_view) &&
-              meta_renderer_view_is_pq_in_hardware (META_RENDERER_VIEW (stage_view)))
-            goto reconcile;
+           * buffer through that conversion if it is in the encoding views
+           * are composited in (SDR), or past it if it already is the PQ
+           * signal (HDR10): atomic flips set the pipeline for each buffer,
+           * and change the plane's format. */
+          pq_in_hardware =
+            META_IS_RENDERER_VIEW (stage_view) &&
+            meta_renderer_view_is_pq_in_hardware (META_RENDERER_VIEW (stage_view));
+          scanout_pq = FALSE;
+          if (pq_in_hardware)
+            {
+              reason = "plane converts the view to PQ, with legacy KMS";
+              if (!meta_kms_device_uses_atomic_mode_setting (
+                    meta_kms_crtc_get_device (meta_crtc_kms_get_kms_crtc (crtc))))
+                goto reconcile;
+
+              scanout_pq = meta_wayland_color_description_is_hdr10 (
+                surface->color_management.description);
+              reason = "content needs a color conversion";
+              if (!scanout_pq &&
+                  meta_wayland_color_description_needs_conversion (
+                    surface->color_management.description))
+                goto reconcile;
+            }
 
           /* Only HDR10 content can go straight to an output in the BT.2100
            * color mode, and only content needing no conversion (BT.709 SDR)
@@ -346,7 +367,8 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
             goto reconcile;
 
           reason = "content not in the output's color mode";
-          if (META_IS_RENDERER_VIEW (stage_view) &&
+          if (!pq_in_hardware &&
+              META_IS_RENDERER_VIEW (stage_view) &&
               (meta_renderer_view_get_color_mode (META_RENDERER_VIEW (stage_view)) ==
                META_OUTPUT_COLOR_MODE_BT2100 ?
                !meta_wayland_color_description_is_hdr10 (surface->color_management.description) :
@@ -423,6 +445,8 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
             goto reconcile;
 
           reason = NULL;
+          if (META_IS_DRM_BUFFER (scanout))
+            meta_drm_buffer_set_pq (META_DRM_BUFFER (scanout), scanout_pq);
           clutter_stage_view_assign_next_scanout (stage_view, scanout);
 
           /* A fullscreen surface scanned out directly may have its frames
@@ -445,8 +469,19 @@ reconcile:
           if (reason != view_candidate->blocked_reason)
             {
                 if (reason)
-                  meta_topic (META_DEBUG_SCANOUT, "scanout blocked: %s%s\n",
-                              reason, detail);
+                  {
+                    g_autofree char *view_name = NULL;
+                    MetaWindow *top_window = window_actor ?
+                      meta_window_actor_get_meta_window (window_actor) : NULL;
+
+                    g_object_get (stage_view, "name", &view_name, NULL);
+                    meta_topic (META_DEBUG_SCANOUT,
+                                "scanout blocked on %s (top window \"%s\"): %s%s\n",
+                                view_name ? view_name : "?",
+                                top_window && meta_window_get_title (top_window) ?
+                                meta_window_get_title (top_window) : "",
+                                reason, detail);
+                  }
                 view_candidate->blocked_reason = reason;
             }
 

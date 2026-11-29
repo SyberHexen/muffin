@@ -33,6 +33,7 @@
 #include "backends/native/meta-kms-device-private.h"
 #include "backends/native/meta-kms-impl-device.h"
 #include "backends/native/meta-kms-plane.h"
+#include "backends/native/meta-kms-update.h"
 #include "backends/native/meta-kms-update-private.h"
 
 struct _MetaKmsCrtc
@@ -84,6 +85,8 @@ struct _MetaKmsCrtc
      * (see meta_kms_crtc_set_bt2100_in_plane()): until then, a pipeline
      * another display server left is left alone */
     gboolean decided;
+    /* What the plane shows (see meta_kms_crtc_add_plane_color()) */
+    MetaKmsPlaneColor plane_color;
 
     /* The ramp last programmed, to program it again after a mode set */
     int ramp_size;
@@ -98,6 +101,9 @@ struct _MetaKmsCrtc
     gboolean sdr_mapped;
     int ramp_size;
     uint16_t *ramp;
+
+    gboolean plane_color_set;
+    MetaKmsPlaneColor plane_color;
   } pending;
 
   /* The gamma ramp clients asked for: on outputs in the BT.2100 color mode
@@ -878,6 +884,9 @@ meta_kms_crtc_set_bt2100_in_plane (MetaKmsCrtc  *crtc,
 {
   g_return_if_fail (!plane || meta_kms_plane_get_bt2100_pipeline (plane));
 
+  if (plane != crtc->bt2100.plane)
+    crtc->bt2100.plane_color = META_KMS_PLANE_COLOR_COMPOSITED;
+
   crtc->bt2100.plane = plane;
   crtc->bt2100.sdr_white = sdr_white;
   crtc->bt2100.decided = TRUE;
@@ -1376,7 +1385,15 @@ meta_kms_crtc_add_color_state (MetaKmsCrtc       *crtc,
 
   if (crtc->bt2100.plane)
     {
-      if (!add_bt2100_in_plane (crtc, fd, req, blobs, size, red, green, blue,
+      /* A client buffer in the PQ signal is scanned out past the pipeline:
+       * the ramp goes in once the view is composited again (see
+       * meta_kms_crtc_add_plane_color()) */
+      gboolean scanning_out_pq =
+        crtc->bt2100.programmed_plane == crtc->bt2100.plane &&
+        crtc->bt2100.plane_color == META_KMS_PLANE_COLOR_SCANOUT_PQ;
+
+      if (!scanning_out_pq &&
+          !add_bt2100_in_plane (crtc, fd, req, blobs, size, red, green, blue,
                                 error))
         return FALSE;
 
@@ -1478,7 +1495,8 @@ meta_kms_crtc_add_bt2100_in_plane_again (MetaKmsCrtc       *crtc,
   int size = crtc->bt2100.ramp_size;
   const uint16_t *ramp = crtc->bt2100.ramp;
 
-  if (!crtc->bt2100.plane || crtc->bt2100.programmed_plane != crtc->bt2100.plane)
+  if (!crtc->bt2100.plane || crtc->bt2100.programmed_plane != crtc->bt2100.plane ||
+      crtc->bt2100.plane_color == META_KMS_PLANE_COLOR_SCANOUT_PQ)
     return TRUE;
 
   return add_bt2100_in_plane (crtc, fd, req, blobs, size,
@@ -1497,6 +1515,12 @@ meta_kms_crtc_add_bt2100_in_plane_again (MetaKmsCrtc       *crtc,
 void
 meta_kms_crtc_color_state_committed (MetaKmsCrtc *crtc)
 {
+  if (crtc->pending.plane_color_set)
+    {
+      crtc->pending.plane_color_set = FALSE;
+      crtc->bt2100.plane_color = crtc->pending.plane_color;
+    }
+
   if (!crtc->pending.added)
     return;
 
@@ -1524,6 +1548,7 @@ void
 meta_kms_crtc_color_state_discarded (MetaKmsCrtc *crtc)
 {
   crtc->pending.added = FALSE;
+  crtc->pending.plane_color_set = FALSE;
   g_clear_pointer (&crtc->pending.ramp, g_free);
 }
 
@@ -1538,6 +1563,78 @@ meta_kms_crtc_destroy_blobs (int     fd,
                              GArray *blobs)
 {
   destroy_blobs (fd, blobs);
+}
+
+/**
+ * meta_kms_crtc_add_plane_color:
+ * @color: what the primary plane shows in this commit
+ * @added: (out): whether anything was added, so the commit's outcome must
+ *   be told (meta_kms_crtc_color_state_committed() or _discarded())
+ *
+ * For a CRTC whose primary plane converts its view to PQ: when what the
+ * plane shows changes, adds the plane's color pipeline for it. A client
+ * buffer already in the PQ signal (HDR10) is shown past the pipeline; the
+ * view, and a client buffer in the encoding the view is composited in, go
+ * through it, with all of its state: the plane is rebuilt for the buffer's
+ * format, which drops a pipeline it isn't given on amdgpu before DCN 3.2.
+ */
+gboolean
+meta_kms_crtc_add_plane_color (MetaKmsCrtc        *crtc,
+                               int                 fd,
+                               drmModeAtomicReq   *req,
+                               GArray             *blobs,
+                               MetaKmsPlaneColor   color,
+                               gboolean           *added,
+                               GError            **error)
+{
+  MetaKmsPlane *plane = crtc->bt2100.plane;
+  MetaKmsPlane *set_plane;
+
+  *added = FALSE;
+
+  set_plane = crtc->pending.added ? crtc->pending.bt2100_plane :
+                                    crtc->bt2100.programmed_plane;
+  if (!plane || set_plane != plane || color == crtc->bt2100.plane_color)
+    return TRUE;
+
+  if (color == META_KMS_PLANE_COLOR_SCANOUT_PQ)
+    {
+      const MetaKmsBt2100Pipeline *pipeline =
+        meta_kms_plane_get_bt2100_pipeline (plane);
+
+      if (!add_atomic_property (req, meta_kms_plane_get_id (plane),
+                                pipeline->color_pipeline_prop_id, 0))
+        {
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                       "Can't take plane %u's color pipeline out",
+                       meta_kms_plane_get_id (plane));
+          return FALSE;
+        }
+    }
+  else
+    {
+      int size = crtc->bt2100.ramp_size;
+      const uint16_t *ramp = crtc->bt2100.ramp;
+
+      if (crtc->pending.added && crtc->pending.bt2100_plane)
+        {
+          size = crtc->pending.ramp_size;
+          ramp = crtc->pending.ramp;
+        }
+
+      if (!add_bt2100_in_plane (crtc, fd, req, blobs, size,
+                                ramp,
+                                ramp ? ramp + size : NULL,
+                                ramp ? ramp + 2 * size : NULL,
+                                error))
+        return FALSE;
+    }
+
+  crtc->pending.plane_color_set = TRUE;
+  crtc->pending.plane_color = color;
+  *added = TRUE;
+
+  return TRUE;
 }
 
 /**
