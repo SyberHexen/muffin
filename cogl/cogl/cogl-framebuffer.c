@@ -1386,6 +1386,20 @@ cogl_framebuffer_discard_buffers (CoglFramebuffer *framebuffer,
   ctx->driver_vtable->framebuffer_discard_buffers (framebuffer, buffers);
 }
 
+CoglTimestampQuery *
+cogl_framebuffer_create_timestamp_query (CoglFramebuffer *framebuffer)
+{
+  CoglContext *ctx = framebuffer->context;
+
+  if (!cogl_has_feature (ctx, COGL_FEATURE_ID_TIMESTAMP_QUERY))
+    return NULL;
+
+  /* What was drawn so far goes to the GPU first */
+  _cogl_framebuffer_flush_journal (framebuffer);
+
+  return _cogl_context_create_timestamp_query (ctx);
+}
+
 void
 cogl_framebuffer_finish (CoglFramebuffer *framebuffer)
 {

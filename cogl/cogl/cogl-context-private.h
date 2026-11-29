@@ -340,4 +340,7 @@ _cogl_context_get_gl_extensions (CoglContext *context);
 const char *
 _cogl_context_get_gl_version (CoglContext *context);
 
+CoglTimestampQuery *
+_cogl_context_create_timestamp_query (CoglContext *context);
+
 #endif /* __COGL_CONTEXT_PRIVATE_H */

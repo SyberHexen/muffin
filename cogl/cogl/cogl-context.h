@@ -214,6 +214,7 @@ typedef enum _CoglFeatureID
   COGL_FEATURE_ID_BUFFER_AGE,
   COGL_FEATURE_ID_TEXTURE_EGL_IMAGE_EXTERNAL,
   COGL_FEATURE_ID_BLIT_FRAMEBUFFER,
+  COGL_FEATURE_ID_TIMESTAMP_QUERY,
 
   /*< private >*/
   _COGL_N_FEATURE_IDS   /*< skip >*/
@@ -354,6 +355,39 @@ typedef enum _CoglGraphicsResetStatus
  *
  * Return value: a #CoglGraphicsResetStatus
  */
+/**
+ * cogl_context_timestamp_query_is_available:
+ *
+ * Returns: whether the GPU reached @query, so its time can be read without
+ *   waiting
+ */
+COGL_EXPORT gboolean
+cogl_context_timestamp_query_is_available (CoglContext        *context,
+                                           CoglTimestampQuery *query);
+
+/**
+ * cogl_context_timestamp_query_get_time_ns:
+ *
+ * Returns: the GPU time @query was reached at, in nanoseconds; waits for it
+ *   if it wasn't yet (see cogl_context_timestamp_query_is_available())
+ */
+COGL_EXPORT int64_t
+cogl_context_timestamp_query_get_time_ns (CoglContext        *context,
+                                          CoglTimestampQuery *query);
+
+COGL_EXPORT void
+cogl_context_timestamp_query_free (CoglContext        *context,
+                                   CoglTimestampQuery *query);
+
+/**
+ * cogl_context_get_gpu_time_ns:
+ *
+ * Returns: the GPU's current time, in the clock of timestamp queries, in
+ *   nanoseconds
+ */
+COGL_EXPORT int64_t
+cogl_context_get_gpu_time_ns (CoglContext *context);
+
 COGL_EXPORT CoglGraphicsResetStatus
 cogl_get_graphics_reset_status (CoglContext *context);
 
