@@ -449,18 +449,28 @@ meta_color_transform_is_ramp_neutral (int             size,
  * @pixels: premultiplied ARGB8888 (B, G, R, A in memory) SDR pixels
  * @sdr_white: the luminance SDR white is shown at, in cd/m²
  *
+ * @ramp_size: entries of @red, @green and @blue, or 0
+ * @red: (nullable): the gamma ramp the output shows its view through
+ *
  * Converts the pixels, in place, to what an output in the BT.2100 color
- * mode takes: BT.2020 primaries, PQ, SDR white at @sdr_white, the same
- * conversion the composited views get.  For images that skip compositing,
+ * mode takes: BT.2020 primaries, PQ, SDR white at @sdr_white, through the
+ * output's gamma ramp (Night Light, color correction) if any, the same
+ * conversion the composited views get (see
+ * meta_color_transform_get_pq_lut3d()).  For images that skip compositing,
  * as a hardware cursor.  Coverage stays premultiplied, now in PQ.
  */
 void
-meta_color_transform_encode_sdr_pixels_pq (uint8_t *pixels,
-                                           int      width,
-                                           int      height,
-                                           int      rowstride,
-                                           float    sdr_white)
+meta_color_transform_encode_sdr_pixels_pq (uint8_t        *pixels,
+                                           int             width,
+                                           int             height,
+                                           int             rowstride,
+                                           float           sdr_white,
+                                           int             ramp_size,
+                                           const uint16_t *red,
+                                           const uint16_t *green,
+                                           const uint16_t *blue)
 {
+  const uint16_t *ramps[3] = { red, green, blue };
   /* BT.709 to BT.2020, linear (ITU-R BT.2087) */
   static const float m[3][3] = {
     { 0.6274f, 0.3293f, 0.0433f },
@@ -468,11 +478,16 @@ meta_color_transform_encode_sdr_pixels_pq (uint8_t *pixels,
     { 0.0164f, 0.0880f, 0.8956f },
   };
   float scale = sdr_white / 10000.0f;
-  float decode[256];
-  int x, y, i;
+  float decode[3][256];
+  int x, y, i, c;
 
-  for (i = 0; i < 256; i++)
-    decode[i] = sdr_to_linear (i / 255.0f);
+  /* The ramp maps the SDR encoding, as in the view's conversion */
+  for (c = 0; c < 3; c++)
+    for (i = 0; i < 256; i++)
+      decode[c][i] = ramp_size > 1 && ramps[c] ?
+        sdr_to_linear ((float) apply_ramp_channel (ramp_size, ramps[c],
+                                                   i / 255.0)) :
+        sdr_to_linear (i / 255.0f);
 
   for (y = 0; y < height; y++)
     {
@@ -482,7 +497,6 @@ meta_color_transform_encode_sdr_pixels_pq (uint8_t *pixels,
         {
           float a = p[3] / 255.0f;
           float rgb[3], lin[3];
-          int c;
 
           if (p[3] == 0)
             continue;
@@ -492,7 +506,7 @@ meta_color_transform_encode_sdr_pixels_pq (uint8_t *pixels,
             {
               int v = (int) roundf (p[2 - c] / a);
 
-              lin[c] = decode[CLAMP (v, 0, 255)];
+              lin[c] = decode[c][CLAMP (v, 0, 255)];
             }
 
           for (c = 0; c < 3; c++)

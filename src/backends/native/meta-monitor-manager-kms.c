@@ -540,6 +540,16 @@ update_view_gamma (MetaMonitorManager *manager,
 /* Applies @output's gamma ramp (the clients', with its color correction):
  * on the hardware, or in the view in the BT.2100 color mode when the view
  * converts to PQ */
+static gboolean
+update_cursor_idle (gpointer user_data)
+{
+  MetaBackend *backend = user_data;
+
+  meta_cursor_renderer_force_update (meta_backend_get_cursor_renderer (backend));
+
+  return G_SOURCE_REMOVE;
+}
+
 static void
 apply_output_gamma (MetaMonitorManager *manager,
                     MetaOutput         *output)
@@ -556,6 +566,12 @@ apply_output_gamma (MetaMonitorManager *manager,
 
   if (!crtc)
     return;
+
+  /* The hardware cursor image over a BT.2100 output is converted with the
+   * ramp too (see meta-cursor-renderer-native.c): again, once it's set */
+  if (output->color_mode == META_OUTPUT_COLOR_MODE_BT2100)
+    g_idle_add_full (G_PRIORITY_HIGH, update_cursor_idle,
+                     g_object_ref (backend), g_object_unref);
 
   /* Unless the plane converts the view to PQ, which takes the ramp in its
    * color pipeline */
