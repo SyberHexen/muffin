@@ -12,3 +12,6 @@
 
 /* Supports PangoFt2 */
 #mesondefine HAVE_PANGO_FT2
+
+/* Have timerfd_create() */
+#mesondefine HAVE_TIMERFD
