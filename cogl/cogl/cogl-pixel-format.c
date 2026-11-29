@@ -176,6 +176,20 @@ static const CoglPixelFormatInfo format_info_table[] = {
     .bpp = { 4 },
   },
   {
+    .cogl_format = COGL_PIXEL_FORMAT_XRGB_2101010,
+    .format_str = "XRGB_2101010",
+    .n_planes = 1,
+    .aligned = 0,
+    .bpp = { 4 },
+  },
+  {
+    .cogl_format = COGL_PIXEL_FORMAT_XBGR_2101010,
+    .format_str = "XBGR_2101010",
+    .n_planes = 1,
+    .aligned = 0,
+    .bpp = { 4 },
+  },
+  {
     .cogl_format = COGL_PIXEL_FORMAT_RGBA_8888_PRE,
     .format_str = "RGBA_8888_PRE",
     .n_planes = 1,
@@ -269,6 +283,20 @@ static const CoglPixelFormatInfo format_info_table[] = {
   {
     .cogl_format = COGL_PIXEL_FORMAT_ABGR_FP_16161616,
     .format_str = "ABGR_FP_16161616",
+    .n_planes = 1,
+    .bpp = { 8 },
+    .aligned = 1
+  },
+  {
+    .cogl_format = COGL_PIXEL_FORMAT_XRGB_FP_16161616,
+    .format_str = "XRGB_FP_16161616",
+    .n_planes = 1,
+    .bpp = { 8 },
+    .aligned = 1
+  },
+  {
+    .cogl_format = COGL_PIXEL_FORMAT_XBGR_FP_16161616,
+    .format_str = "XBGR_FP_16161616",
     .n_planes = 1,
     .bpp = { 8 },
     .aligned = 1
