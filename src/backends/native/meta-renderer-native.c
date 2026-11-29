@@ -469,6 +469,8 @@ static gboolean onscreen_wants_10bit (MetaOnscreenNative *onscreen_native);
 static gboolean choose_deep_egl_config (MetaEgl    *egl,
                                         EGLDisplay  egl_display,
                                         EGLint      renderable_type,
+                                        EGLint      stencil_size,
+                                        EGLint      depth_size,
                                         uint32_t    format,
                                         EGLConfig  *out_config,
                                         GError    **error);
@@ -519,7 +521,7 @@ init_secondary_gpu_state_gpu_copy_mode (MetaRendererNative         *renderer_nat
                           "its EGL context has a fixed config");
         }
       else if (!choose_deep_egl_config (egl, renderer_gpu_data->egl_display,
-                                        EGL_OPENGL_ES3_BIT,
+                                        EGL_OPENGL_ES3_BIT, 0, 0,
                                         GBM_FORMAT_XRGB2101010, &config,
                                         &local_error))
         {
@@ -2935,6 +2937,8 @@ static gboolean
 choose_deep_egl_config (MetaEgl     *egl,
                         EGLDisplay   egl_display,
                         EGLint       renderable_type,
+                        EGLint       stencil_size,
+                        EGLint       depth_size,
                         uint32_t     format,
                         EGLConfig   *out_config,
                         GError     **error)
@@ -2947,6 +2951,8 @@ choose_deep_egl_config (MetaEgl     *egl,
     EGL_BLUE_SIZE, bits,
     EGL_ALPHA_SIZE, EGL_DONT_CARE,
     EGL_BUFFER_SIZE, EGL_DONT_CARE,
+    EGL_STENCIL_SIZE, stencil_size,
+    EGL_DEPTH_SIZE, depth_size,
     EGL_RENDERABLE_TYPE, renderable_type,
     EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
     EGL_COLOR_COMPONENT_TYPE_EXT, is_float ?
@@ -3028,6 +3034,8 @@ meta_renderer_native_create_surface_gbm (CoglOnscreen        *onscreen,
         half_float_first : ten_bit_first;
       g_autoptr (GError) local_error = NULL;
       EGLint renderable_type = 0;
+      EGLint stencil_size = 0;
+      EGLint depth_size = 0;
       unsigned int i;
 
       if (!cogl_display_egl->egl_context_no_config)
@@ -3052,6 +3060,25 @@ meta_renderer_native_create_surface_gbm (CoglOnscreen        *onscreen,
        * requiring it would rule all of them out */
       renderable_type &= ~EGL_OPENGL_ES_BIT;
 
+      /* The stencil and depth buffers of Cogl's config: a clipped redraw
+       * of a region of several rectangles clips with the stencil buffer,
+       * and without one the clear covers the region's bounding box while
+       * only what is inside its rectangles is painted again, leaving the
+       * rest black (black boxes around changing text and windows) */
+      if (!meta_egl_get_config_attrib (egl, cogl_renderer_egl->edpy,
+                                       cogl_display_egl->egl_config,
+                                       EGL_STENCIL_SIZE,
+                                       &stencil_size, &local_error) ||
+          !meta_egl_get_config_attrib (egl, cogl_renderer_egl->edpy,
+                                       cogl_display_egl->egl_config,
+                                       EGL_DEPTH_SIZE,
+                                       &depth_size, &local_error))
+        {
+          g_warning ("10-bit output unavailable, using 8 bits: %s",
+                     local_error->message);
+          goto fallback;
+        }
+
       for (i = 0; i < G_N_ELEMENTS (ten_bit_first); i++)
         {
           EGLConfig config;
@@ -3062,7 +3089,8 @@ meta_renderer_native_create_surface_gbm (CoglOnscreen        *onscreen,
             continue;
 
           if (!choose_deep_egl_config (egl, cogl_renderer_egl->edpy,
-                                       renderable_type, deep_formats[i],
+                                       renderable_type, stencil_size,
+                                       depth_size, deep_formats[i],
                                        &config, &local_error) ||
               !create_surface_gbm_for_format (onscreen, width, height,
                                               deep_formats[i], config,
