@@ -81,6 +81,9 @@ void _clutter_stage_cogl_view_presented (ClutterStageCogl *stage_cogl,
                                          CoglFrameEvent    frame_event,
                                          ClutterFrameInfo *frame_info);
 
+CLUTTER_EXPORT
+int64_t clutter_stage_view_cogl_get_render_time_estimate (ClutterStageViewCogl *view_cogl);
+
 G_END_DECLS
 
 #endif /* __CLUTTER_STAGE_COGL_H__ */

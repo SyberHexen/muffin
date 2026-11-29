@@ -50,6 +50,9 @@
 
 #define MAX_STACK_RECTS 256
 
+/* Frames whose render time the estimate covers */
+#define RENDER_TIME_SAMPLES 16
+
 typedef struct _ClutterStageViewCoglPrivate
 {
   /* Damage history, in stage view render target framebuffer coordinate space.
@@ -65,6 +68,26 @@ typedef struct _ClutterStageViewCoglPrivate
   int64_t next_presentation_time;
   /* The refresh the frame on its way was timed for, -1 if not known */
   int64_t pending_presentation_time;
+
+  /* How long its frames take, from the start of their redraw until the
+   * GPU finished them (see measure_frame_start()) */
+  struct {
+    int64_t start_us;             /* the redraw started (CPU clock) */
+    int64_t gpu_to_cpu_us;        /* CPU minus GPU clock, at the query */
+    CoglTimestampQuery *done;     /* the GPU finished the frame */
+  } frame_timing;
+  int64_t render_times_us[RENDER_TIME_SAMPLES];
+  int n_render_times;
+  int next_render_time;
+
+  /* MUFFIN_DEBUG_FRAME_TIMING=1 */
+  struct {
+    int64_t window_start_us;
+    int frames;
+    int unmeasured;
+    int64_t sum_us;
+    int64_t max_us;
+  } frame_timing_stats;
 } ClutterStageViewCoglPrivate;
 
 G_DEFINE_TYPE_WITH_PRIVATE (ClutterStageViewCogl, clutter_stage_view_cogl,
@@ -846,6 +869,156 @@ transform_swap_region_to_onscreen (ClutterStageView *view,
 }
 
 static gboolean
+is_frame_timing_debug (void)
+{
+  static int debug = -1;
+
+  if (debug < 0)
+    debug = g_strcmp0 (g_getenv ("MUFFIN_DEBUG_FRAME_TIMING"), "1") == 0;
+
+  return debug;
+}
+
+static void
+log_frame_timing (ClutterStageView            *view,
+                  ClutterStageViewCoglPrivate *view_priv,
+                  int64_t                      now_us)
+{
+  g_autofree char *name = NULL;
+  int64_t estimate = -1;
+  int i;
+
+  if (now_us - view_priv->frame_timing_stats.window_start_us < G_USEC_PER_SEC)
+    return;
+
+  for (i = 0; i < view_priv->n_render_times; i++)
+    estimate = MAX (estimate, view_priv->render_times_us[i]);
+
+  g_object_get (view, "name", &name, NULL);
+  if (view_priv->frame_timing_stats.frames > 0)
+    g_message ("FRAMETIME %s frames=%d unmeasured=%d avg=%.2fms max=%.2fms "
+               "estimate=%.2fms", name ? name : "?",
+               view_priv->frame_timing_stats.frames,
+               view_priv->frame_timing_stats.unmeasured,
+               view_priv->frame_timing_stats.sum_us / 1000.0 /
+               MAX (1, view_priv->frame_timing_stats.frames -
+                       view_priv->frame_timing_stats.unmeasured),
+               view_priv->frame_timing_stats.max_us / 1000.0,
+               estimate / 1000.0);
+
+  memset (&view_priv->frame_timing_stats, 0,
+          sizeof (view_priv->frame_timing_stats));
+  view_priv->frame_timing_stats.window_start_us = now_us;
+}
+
+/*
+ * The render time of a view's frames: from the start of their redraw until
+ * the GPU finished them, measured with a GPU timestamp placed after the
+ * frame's commands (before the swap, which submits it with them) and read
+ * back a frame later, when the GPU has long passed it (never waiting for
+ * it).
+ */
+/* When the current stage redraw started, 0 outside of one */
+static int64_t stage_redraw_start_us;
+
+static void
+measure_frame_start (ClutterStageView *view)
+{
+  ClutterStageViewCogl *view_cogl = CLUTTER_STAGE_VIEW_COGL (view);
+  ClutterStageViewCoglPrivate *view_priv =
+    clutter_stage_view_cogl_get_instance_private (view_cogl);
+  CoglFramebuffer *onscreen = clutter_stage_view_get_onscreen (view);
+  CoglContext *ctx = cogl_framebuffer_get_context (onscreen);
+  int64_t now_us = g_get_monotonic_time ();
+  /* From the start of the stage update: views drawn in the same update
+   * wait for each other */
+  int64_t start_us = stage_redraw_start_us > 0 ? stage_redraw_start_us : now_us;
+
+  if (view_priv->frame_timing.done)
+    {
+      if (cogl_context_timestamp_query_is_available (ctx,
+                                                     view_priv->frame_timing.done))
+        {
+          int64_t done_us =
+            cogl_context_timestamp_query_get_time_ns (ctx,
+                                                      view_priv->frame_timing.done) /
+            1000 + view_priv->frame_timing.gpu_to_cpu_us;
+          int64_t render_time_us = done_us - view_priv->frame_timing.start_us;
+
+          if (render_time_us > 0 && render_time_us < G_USEC_PER_SEC)
+            {
+              view_priv->render_times_us[view_priv->next_render_time] =
+                render_time_us;
+              view_priv->next_render_time =
+                (view_priv->next_render_time + 1) % RENDER_TIME_SAMPLES;
+              view_priv->n_render_times =
+                MIN (view_priv->n_render_times + 1, RENDER_TIME_SAMPLES);
+
+              view_priv->frame_timing_stats.sum_us += render_time_us;
+              view_priv->frame_timing_stats.max_us =
+                MAX (view_priv->frame_timing_stats.max_us, render_time_us);
+            }
+        }
+      else
+        {
+          view_priv->frame_timing_stats.unmeasured++;
+        }
+
+      cogl_context_timestamp_query_free (ctx, view_priv->frame_timing.done);
+      view_priv->frame_timing.done = NULL;
+    }
+
+  view_priv->frame_timing.start_us = start_us;
+  view_priv->frame_timing_stats.frames++;
+
+  if (is_frame_timing_debug ())
+    log_frame_timing (view, view_priv, now_us);
+}
+
+static void
+measure_frame_submitted (ClutterStageView *view)
+{
+  ClutterStageViewCogl *view_cogl = CLUTTER_STAGE_VIEW_COGL (view);
+  ClutterStageViewCoglPrivate *view_priv =
+    clutter_stage_view_cogl_get_instance_private (view_cogl);
+  CoglFramebuffer *onscreen = clutter_stage_view_get_onscreen (view);
+  CoglContext *ctx = cogl_framebuffer_get_context (onscreen);
+  int64_t gpu_now_us;
+
+  if (!cogl_has_feature (ctx, COGL_FEATURE_ID_TIMESTAMP_QUERY))
+    return;
+
+  view_priv->frame_timing.done =
+    cogl_framebuffer_create_timestamp_query (clutter_stage_view_get_framebuffer (view));
+  gpu_now_us = cogl_context_get_gpu_time_ns (ctx) / 1000;
+  view_priv->frame_timing.gpu_to_cpu_us = g_get_monotonic_time () - gpu_now_us;
+}
+
+/**
+ * clutter_stage_view_cogl_get_render_time_estimate: (skip)
+ *
+ * Returns: how long the view's frames took at most lately, from the start
+ *   of their redraw until the GPU finished them, in microseconds, or -1 if
+ *   not known yet
+ */
+int64_t
+clutter_stage_view_cogl_get_render_time_estimate (ClutterStageViewCogl *view_cogl)
+{
+  ClutterStageViewCoglPrivate *view_priv =
+    clutter_stage_view_cogl_get_instance_private (view_cogl);
+  int64_t estimate = -1;
+  int i;
+
+  if (view_priv->n_render_times < RENDER_TIME_SAMPLES / 2)
+    return -1;
+
+  for (i = 0; i < view_priv->n_render_times; i++)
+    estimate = MAX (estimate, view_priv->render_times_us[i]);
+
+  return estimate;
+}
+
+static gboolean
 clutter_stage_cogl_redraw_view (ClutterStageWindow *stage_window,
                                 ClutterStageView   *view)
 {
@@ -870,6 +1043,8 @@ clutter_stage_cogl_redraw_view (ClutterStageWindow *stage_window,
   int buffer_age = 0;
 
   gboolean res;
+
+  measure_frame_start (view);
 
   clutter_stage_view_get_layout (view, &view_rect);
   fb_scale = clutter_stage_view_get_scale (view);
@@ -1069,6 +1244,9 @@ clutter_stage_cogl_redraw_view (ClutterStageWindow *stage_window,
       cairo_region_destroy (queued_redraw_clip);
       cairo_region_destroy (swap_region_in_stage_space);
     }
+  /* Before the swap, which submits it with the frame's commands */
+  measure_frame_submitted (view);
+
   res = swap_framebuffer (stage_window,
                           view,
                           swap_region,
@@ -1127,6 +1305,8 @@ clutter_stage_cogl_redraw (ClutterStageWindow *stage_window)
 
   COGL_TRACE_BEGIN (ClutterStageCoglRedraw, "Paint (Cogl Redraw)");
 
+  stage_redraw_start_us = now;
+
   for (l = _clutter_stage_window_get_views (stage_window); l; l = l->next)
     {
       ClutterStageView *view = l->data;
@@ -1173,6 +1353,8 @@ clutter_stage_cogl_redraw (ClutterStageWindow *stage_window)
 
   if (any_due)
     stage_cogl->frame_count++;
+
+  stage_redraw_start_us = 0;
 
   COGL_TRACE_END (ClutterStageCoglRedraw);
 }
@@ -1244,6 +1426,16 @@ clutter_stage_view_cogl_finalize (GObject *object)
   clutter_stage_view_cogl_get_instance_private (view_cogl);
 
   clutter_damage_history_free (view_priv->damage_history);
+
+  /* A view going away (a monitor change) has its last frame's query left */
+  if (view_priv->frame_timing.done)
+    {
+      CoglContext *ctx =
+        clutter_backend_get_cogl_context (clutter_get_default_backend ());
+
+      cogl_context_timestamp_query_free (ctx, view_priv->frame_timing.done);
+      view_priv->frame_timing.done = NULL;
+    }
 
   G_OBJECT_CLASS (clutter_stage_view_cogl_parent_class)->finalize (object);
 }

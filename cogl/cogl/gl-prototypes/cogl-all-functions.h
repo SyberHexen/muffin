@@ -224,6 +224,26 @@ COGL_EXT_FUNCTION (void, glDeleteSync,
 COGL_EXT_END ()
 #endif
 
+/* GPU timestamps (core in OpenGL 3.3), for measuring how long frames
+ * take to render */
+COGL_EXT_BEGIN (timer_query, 3, 3,
+                0, /* not in either GLES */
+                "\0",
+                "\0")
+COGL_EXT_FUNCTION (void, glGenQueries,
+                   (GLsizei n, GLuint *ids))
+COGL_EXT_FUNCTION (void, glDeleteQueries,
+                   (GLsizei n, const GLuint *ids))
+COGL_EXT_FUNCTION (void, glQueryCounter,
+                   (GLuint id, GLenum target))
+COGL_EXT_FUNCTION (void, glGetQueryObjectiv,
+                   (GLuint id, GLenum pname, GLint *params))
+COGL_EXT_FUNCTION (void, glGetQueryObjectui64v,
+                   (GLuint id, GLenum pname, GLuint64 *params))
+COGL_EXT_FUNCTION (void, glGetInteger64v,
+                   (GLenum pname, GLint64 *data))
+COGL_EXT_END ()
+
 COGL_EXT_BEGIN (draw_buffers, 2, 0,
                 COGL_EXT_IN_GLES3,
                 "ARB\0EXT\0",

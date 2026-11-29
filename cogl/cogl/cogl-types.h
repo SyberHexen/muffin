@@ -533,6 +533,14 @@ typedef enum
   COGL_STEREO_RIGHT
 } CoglStereoMode;
 
+/**
+ * CoglTimestampQuery:
+ *
+ * A point in a GPU's command stream, whose time is known once the GPU
+ * reached it (see cogl_framebuffer_create_timestamp_query()).
+ */
+typedef struct _CoglTimestampQuery CoglTimestampQuery;
+
 G_END_DECLS
 
 #endif /* __COGL_TYPES_H__ */
