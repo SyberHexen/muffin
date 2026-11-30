@@ -49,6 +49,18 @@ void meta_color_transform_get_pq_lut3d (int             size,
                                         const uint16_t *blue,
                                         float          *lut);
 
+void meta_color_transform_get_sdr_pq_lut3d (int             size,
+                                            float           sdr_white,
+                                            gboolean        bt1886,
+                                            int             ramp_size,
+                                            const uint16_t *red,
+                                            const uint16_t *green,
+                                            const uint16_t *blue,
+                                            float          *lut);
+
+void meta_color_transform_get_bt1886_lut3d (int    size,
+                                            float *lut);
+
 void meta_color_transform_get_hdr10_lut3d (int             size,
                                            float           sdr_white,
                                            float           src_peak,

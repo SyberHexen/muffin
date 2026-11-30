@@ -32,6 +32,7 @@ typedef struct _MetaDrmBufferPrivate
   MetaKmsYuvMatrix yuv_matrix;
   float content_peak;
   float display_peak;
+  gboolean bt1886;
   gboolean has_scanout_src;
   MetaFixed16Rectangle scanout_src;
 } MetaDrmBufferPrivate;
@@ -84,6 +85,30 @@ meta_drm_buffer_get_yuv_matrix (MetaDrmBuffer *buffer)
   MetaDrmBufferPrivate *priv = meta_drm_buffer_get_instance_private (buffer);
 
   return priv->yuv_matrix;
+}
+
+/**
+ * meta_drm_buffer_set_bt1886:
+ *
+ * Says the buffer is BT.1886 content (video, BT.709 primaries): scanned
+ * out, its signal is decoded as compositing decodes it, a 2.4 power, rather
+ * than as the encoding views are composited in.
+ */
+void
+meta_drm_buffer_set_bt1886 (MetaDrmBuffer *buffer,
+                            gboolean       bt1886)
+{
+  MetaDrmBufferPrivate *priv = meta_drm_buffer_get_instance_private (buffer);
+
+  priv->bt1886 = bt1886;
+}
+
+gboolean
+meta_drm_buffer_is_bt1886 (MetaDrmBuffer *buffer)
+{
+  MetaDrmBufferPrivate *priv = meta_drm_buffer_get_instance_private (buffer);
+
+  return priv->bt1886;
 }
 
 /**

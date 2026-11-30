@@ -358,14 +358,26 @@ static const double bt2020_to_bt709_d[3][3] = {
   { -0.018150763, -0.100578898,  1.118729661 },
 };
 
-/* Applies the gamma ramp to linear BT.2020 light @l (fractions of 10000
- * cd/m²) the way views get it: to the SDR encoding of the BT.709 colors,
- * SDR white at @white */
+/* BT.1886 content (a 2.4 power) in the views' SDR encoding, as compositing
+ * decodes it: @e is its signal as the plane took it */
+static double
+bt1886_to_sdr (double e)
+{
+  double l = pow (fabs (e), 2.4);
+
+  return linear_to_sdr_signed (e < 0.0 ? -l : l);
+}
+
+/* Changes linear BT.2020 light @l (fractions of 10000 cd/m²) in the SDR
+ * encoding of its BT.709 colors, SDR white at @white, as views get it: the
+ * signal of BT.1886 content decoded as compositing decodes it (@bt1886),
+ * and the gamma ramp (@ramp_size 0 for none) */
 static void
-apply_ramp_bt2020 (double          l[3],
-                   double          white,
-                   int             ramp_size,
-                   const uint16_t *ramps[3])
+apply_sdr_bt2020 (double          l[3],
+                  double          white,
+                  gboolean        bt1886,
+                  int             ramp_size,
+                  const uint16_t *ramps[3])
 {
   double e709[3];
   int c;
@@ -375,9 +387,14 @@ apply_ramp_bt2020 (double          l[3],
       double l709 = (bt2020_to_bt709_d[c][0] * l[0] +
                      bt2020_to_bt709_d[c][1] * l[1] +
                      bt2020_to_bt709_d[c][2] * l[2]) / white;
+      double e = linear_to_sdr_signed (l709);
 
-      e709[c] = sdr_to_linear_signed (
-        apply_ramp_channel (ramp_size, ramps[c], linear_to_sdr_signed (l709)));
+      if (bt1886)
+        e = bt1886_to_sdr (e);
+      if (ramp_size >= 2)
+        e = apply_ramp_channel (ramp_size, ramps[c], e);
+
+      e709[c] = sdr_to_linear_signed (e);
     }
 
   for (c = 0; c < 3; c++)
@@ -441,8 +458,81 @@ meta_color_transform_get_pq_lut3d (int             size,
                                    const uint16_t *blue,
                                    float          *lut)
 {
-  meta_color_transform_get_hdr10_lut3d (size, sdr_white, 0.0f, 0.0f,
-                                        ramp_size, red, green, blue, lut);
+  meta_color_transform_get_sdr_pq_lut3d (size, sdr_white, FALSE,
+                                         ramp_size, red, green, blue, lut);
+}
+
+/**
+ * meta_color_transform_get_sdr_pq_lut3d: (skip)
+ * @bt1886: what the plane shows is BT.1886 content (a client buffer)
+ * @ramp_size: entries of the gamma ramp; 0 for none
+ *
+ * As meta_color_transform_get_pq_lut3d(), for a plane converting what it
+ * shows from the views' SDR encoding to PQ: with @bt1886, also gives the
+ * content's signal the 2.4 power compositing decodes it with, where the
+ * plane decoded the SDR encoding.
+ */
+void
+meta_color_transform_get_sdr_pq_lut3d (int             size,
+                                       float           sdr_white,
+                                       gboolean        bt1886,
+                                       int             ramp_size,
+                                       const uint16_t *red,
+                                       const uint16_t *green,
+                                       const uint16_t *blue,
+                                       float          *lut)
+{
+  const uint16_t *ramps[3] = { red, green, blue };
+  double white = sdr_white / 10000.0;
+  int r, g, b;
+
+  if (!red)
+    ramp_size = 0;
+
+  for (b = 0; b < size; b++)
+    for (g = 0; g < size; g++)
+      for (r = 0; r < size; r++)
+        {
+          double l[3] = {
+            pq_to_linear_d ((double) r / (size - 1)),
+            pq_to_linear_d ((double) g / (size - 1)),
+            pq_to_linear_d ((double) b / (size - 1)),
+          };
+          float *out = &lut[3 * (r + size * (g + size * b))];
+          int c;
+
+          apply_sdr_bt2020 (l, white, bt1886, ramp_size, ramps);
+
+          for (c = 0; c < 3; c++)
+            out[c] = (float) linear_to_pq_d (MAX (l[c], 0.0));
+        }
+}
+
+/**
+ * meta_color_transform_get_bt1886_lut3d: (skip)
+ * @size: entries per axis
+ * @lut: (out caller-allocates): as meta_color_transform_get_pq_lut3d()'s
+ *
+ * A 3D LUT from the signal of BT.1886 content to the views' SDR encoding of
+ * its light, as compositing decodes it (a 2.4 power): for a plane showing
+ * such content on an output in the SDR encoding.
+ */
+void
+meta_color_transform_get_bt1886_lut3d (int    size,
+                                       float *lut)
+{
+  int r, g, b;
+
+  for (b = 0; b < size; b++)
+    for (g = 0; g < size; g++)
+      for (r = 0; r < size; r++)
+        {
+          float *out = &lut[3 * (r + size * (g + size * b))];
+
+          out[0] = (float) bt1886_to_sdr ((double) r / (size - 1));
+          out[1] = (float) bt1886_to_sdr ((double) g / (size - 1));
+          out[2] = (float) bt1886_to_sdr ((double) b / (size - 1));
+        }
 }
 
 /**
@@ -491,7 +581,7 @@ meta_color_transform_get_hdr10_lut3d (int             size,
           tone_map_d (l, src_peak, dst_peak);
 
           if (ramp_size >= 2 && red)
-            apply_ramp_bt2020 (l, white, ramp_size, ramps);
+            apply_sdr_bt2020 (l, white, FALSE, ramp_size, ramps);
 
           for (c = 0; c < 3; c++)
             out[c] = (float) linear_to_pq_d (MAX (l[c], 0.0));
