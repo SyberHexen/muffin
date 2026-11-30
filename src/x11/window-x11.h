@@ -103,4 +103,6 @@ void meta_window_x11_get_unframed_position       (MetaWindow *window,
 MetaRectangle meta_window_x11_get_client_rect    (MetaWindowX11 *window_x11);
 
 gboolean meta_window_x11_can_unredirect          (MetaWindowX11 *window_x11);
+
+void meta_window_x11_sync_protocol_scale         (MetaWindow    *window);
 #endif

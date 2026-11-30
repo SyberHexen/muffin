@@ -56,6 +56,30 @@
 
 #define TAKE_FOCUS_FALLBACK_DELAY_MS 150
 
+/* The scale between stage and X protocol coordinates: Xwayland's, which
+ * follows the monitors' scales, or 1 on an X11 compositor */
+static int
+get_protocol_scale (void)
+{
+#ifdef HAVE_WAYLAND
+  if (meta_is_wayland_compositor ())
+    return meta_xwayland_get_effective_scale ();
+#endif
+
+  return 1;
+}
+
+static gboolean
+protocol_scale_known_to_clients (void)
+{
+#ifdef HAVE_WAYLAND
+  if (meta_is_wayland_compositor ())
+    return meta_xwayland_x11_clients_know_scale (get_protocol_scale ());
+#endif
+
+  return TRUE;
+}
+
 enum _MetaGtkEdgeConstraints
 {
   META_GTK_EDGE_CONSTRAINT_TOP_TILED = 1 << 0,
@@ -605,6 +629,7 @@ meta_window_x11_manage (MetaWindow *window)
    * window hints, as that's what the ICCCM says to do.
    */
   priv->client_rect = window->rect;
+  priv->client_rect_scale = get_protocol_scale ();
   window->buffer_rect = window->rect;
 
   /* If the window was reparented into a frame above, the client now sits
@@ -1408,6 +1433,7 @@ meta_window_x11_move_resize_internal (MetaWindow                *window,
   gboolean need_resize_frame = FALSE;
   gboolean frame_shape_changed = FALSE;
   gboolean configure_frame_first;
+  gboolean hold_client;
 
   gboolean is_configure_request;
 
@@ -1465,6 +1491,28 @@ meta_window_x11_move_resize_internal (MetaWindow                *window,
     {
       client_rect.x = borders.total.left;
       client_rect.y = borders.total.top;
+    }
+
+  /* The X server still has the client in the scale it was last given in:
+   * after a scale change, the same stage geometry is new to the client. A
+   * client that follows the scale (GTK) keeps its size in its own units and
+   * reads any geometry it gets in the scale it has, so until it has been
+   * told the new scale, it gets no geometry at all: whatever changes in the
+   * meantime (our frame borders follow the announced scale too) reaches it
+   * with everything else once it knows (meta_window_x11_sync_protocol_scale) */
+  hold_client = FALSE;
+  if (priv->client_rect_scale != get_protocol_scale ())
+    {
+      if (protocol_scale_known_to_clients ())
+        {
+          need_move_client = TRUE;
+          need_resize_client = TRUE;
+          priv->client_rect_scale = get_protocol_scale ();
+        }
+      else
+        {
+          hold_client = TRUE;
+        }
     }
 
   if (client_rect.x != priv->client_rect.x ||
@@ -1544,6 +1592,13 @@ meta_window_x11_move_resize_internal (MetaWindow                *window,
       ((window->size_hints.flags & PPosition) ||
        (window->size_hints.flags & USPosition)))
     need_configure_notify = TRUE;
+
+  if (hold_client)
+    {
+      need_move_client = FALSE;
+      need_resize_client = FALSE;
+      need_configure_notify = FALSE;
+    }
 
   /* If resizing, freeze commits - This is for Xwayland, and a no-op on Xorg */
   if (need_resize_client || need_resize_frame)
@@ -3975,6 +4030,7 @@ meta_window_x11_configure_notify (MetaWindow      *window,
                                       &window->rect.width, &window->rect.height);
 
   priv->client_rect = window->rect;
+  priv->client_rect_scale = get_protocol_scale ();
   window->buffer_rect = window->rect;
 
   meta_window_update_monitor (window, META_WINDOW_UPDATE_MONITOR_FLAGS_NONE);
@@ -4357,4 +4413,28 @@ meta_window_x11_can_unredirect (MetaWindowX11 *window_x11)
     return TRUE;
 
   return FALSE;
+}
+
+/**
+ * meta_window_x11_sync_protocol_scale:
+ * @window: an X11 #MetaWindow
+ *
+ * Gives @window its geometry again if the protocol scale changed since it
+ * was last given, now that X11 clients know the new scale. Queued, so our
+ * own frames, which follow the announced scale as well, have taken it.
+ */
+void
+meta_window_x11_sync_protocol_scale (MetaWindow *window)
+{
+  MetaWindowX11 *window_x11 = META_WINDOW_X11 (window);
+  MetaWindowX11Private *priv = meta_window_x11_get_instance_private (window_x11);
+
+  if (window->override_redirect || window->unmanaging)
+    return;
+
+  if (priv->client_rect_scale == get_protocol_scale ())
+    return;
+
+  meta_window_frame_size_changed (window);
+  meta_window_queue (window, META_QUEUE_MOVE_RESIZE);
 }

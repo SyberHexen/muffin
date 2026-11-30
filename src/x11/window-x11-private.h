@@ -67,6 +67,8 @@ struct _MetaWindowX11Private
   /* These are in server coordinates. If we have a frame, it's
    * relative to the frame. */
   MetaRectangle client_rect;
+  /* The protocol scale client_rect was last given to the X server in */
+  int client_rect_scale;
 
   MetaIconCache icon_cache;
   Pixmap wm_hints_pixmap;
