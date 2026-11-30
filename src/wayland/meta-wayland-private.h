@@ -70,6 +70,11 @@ typedef struct
 
   MetaXWaylandDnd *dnd;
 
+  /* xwayland_shell_v1: surfaces whose serial no window has claimed yet,
+   * and windows whose serial no surface has committed yet (by serial) */
+  GHashTable *serial_surfaces;
+  GHashTable *serial_windows;
+
   gboolean has_xrandr;
   int rr_event_base;
 } MetaXWaylandManager;

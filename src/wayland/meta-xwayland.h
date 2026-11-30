@@ -31,6 +31,8 @@
 #include "meta/types.h"
 #include "wayland/meta-wayland-types.h"
 
+struct wl_client;
+
 META_EXPORT_TEST
 void
 meta_xwayland_override_display_number (int number);
@@ -41,6 +43,17 @@ meta_xwayland_handle_wl_surface_id (MetaWindow *window,
 
 gboolean
 meta_xwayland_is_xwayland_surface (MetaWaylandSurface *surface);
+
+gboolean
+meta_xwayland_is_xwayland_client (const struct wl_client *client);
+
+void
+meta_xwayland_handle_wl_surface_serial (MetaWindow *window,
+                                        uint64_t    serial);
+
+void
+meta_xwayland_surface_serial_committed (MetaWaylandSurface *surface,
+                                        uint64_t            serial);
 
 int
 meta_xwayland_get_effective_scale (void);
