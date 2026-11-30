@@ -857,7 +857,8 @@ get_atomic_primary_plane (MetaCrtc *crtc)
   MetaKmsCrtc *kms_crtc = meta_crtc_kms_get_kms_crtc (crtc);
   MetaKmsDevice *device = meta_kms_crtc_get_device (kms_crtc);
 
-  if (!meta_kms_device_uses_atomic_mode_setting (device))
+  if (!meta_kms_device_uses_atomic_mode_setting (device) ||
+      !meta_kms_crtc_can_take_plane_pipeline (kms_crtc))
     return NULL;
 
   return meta_kms_device_get_primary_plane_for (device, kms_crtc);

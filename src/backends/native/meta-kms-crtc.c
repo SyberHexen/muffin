@@ -1015,6 +1015,21 @@ meta_kms_crtc_is_bt2100_in_plane_programmed (MetaKmsCrtc *crtc)
   return crtc->bt2100.programmed_plane != NULL;
 }
 
+/**
+ * meta_kms_crtc_can_take_plane_pipeline:
+ *
+ * Whether a client buffer can be shown through the primary plane's color
+ * pipeline (its YCbCr conversion, its decoding): where the plane converts
+ * the view to PQ, or where the CRTC doesn't map SDR colors to the
+ * display's primaries, which takes its DEGAMMA_LUT (amdgpu refuses a plane
+ * pipeline next to one).
+ */
+gboolean
+meta_kms_crtc_can_take_plane_pipeline (MetaKmsCrtc *crtc)
+{
+  return crtc->bt2100.plane != NULL || !crtc->color_pipeline.sdr_to_display;
+}
+
 static gboolean
 add_atomic_property (drmModeAtomicReq *req,
                      uint32_t          object_id,
