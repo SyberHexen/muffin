@@ -30,7 +30,9 @@
 #include "core/frame.h"
 #include "core/window-private.h"
 #include "ui/frames.h"
+#include "meta/meta-shadow-factory.h"
 #include "meta/meta-window-actor.h"
+#include "meta/meta-window-shape.h"
 #include "wayland/meta-wayland-buffer.h"
 #include "wayland/meta-wayland-single-pixel-buffer.h"
 #include "wayland/meta-wayland-surface.h"
@@ -128,6 +130,14 @@ struct _MetaWindowActorWayland
   ClutterActor *frame_actor;
   ClutterContent *frame_canvas;
   gboolean frame_redraw_pending;
+
+  /* The shadow of the frame, as an X11 frame's */
+  MetaShadowFactory *shadow_factory;
+  gulong shadow_factory_changed_id;
+  cairo_region_t *shadow_shape_region;
+  MetaWindowShape *shadow_shape;
+  MetaShadow *focused_shadow;
+  MetaShadow *unfocused_shadow;
 };
 
 G_DEFINE_TYPE (MetaWindowActorWayland, meta_window_actor_wayland, META_TYPE_WINDOW_ACTOR)
@@ -524,6 +534,194 @@ meta_window_actor_wayland_queue_frame_drawn (MetaWindowActor *actor,
 {
 }
 
+/*
+ * Shadows. A window Muffin decorates casts the shadow an X11 window with a
+ * frame does (see meta-window-actor-x11.c): its shape is the frame's bounds,
+ * its class the frame type's, and none is cast when maximized, fullscreen
+ * or tiled. A window without the frame draws its own decorations.
+ */
+static gboolean
+has_shadow (MetaWindow *window)
+{
+  if (!window || !window->frame)
+    return FALSE;
+
+  return !(meta_window_get_maximized (window) == META_MAXIMIZE_BOTH ||
+           meta_window_is_fullscreen (window) ||
+           META_WINDOW_TILED (window));
+}
+
+static const char *
+get_shadow_class (MetaWindow *window)
+{
+  switch (meta_window_get_window_type (window))
+    {
+    case META_WINDOW_DROPDOWN_MENU:
+    case META_WINDOW_COMBO:
+      return "dropdown-menu";
+    case META_WINDOW_POPUP_MENU:
+      return "popup-menu";
+    default:
+      return meta_frame_type_to_string (meta_window_get_frame_type (window));
+    }
+}
+
+static void
+clear_shadows (MetaWindowActorWayland *self)
+{
+  g_clear_pointer (&self->focused_shadow, meta_shadow_unref);
+  g_clear_pointer (&self->unfocused_shadow, meta_shadow_unref);
+}
+
+static void
+invalidate_shadow (MetaWindowActorWayland *self)
+{
+  clear_shadows (self);
+  clutter_actor_queue_redraw (CLUTTER_ACTOR (self));
+}
+
+static MetaShadow *
+get_shadow (MetaWindowActorWayland *self,
+            MetaWindow             *window,
+            gboolean                appears_focused)
+{
+  MetaShadow **shadow = appears_focused ? &self->focused_shadow
+                                        : &self->unfocused_shadow;
+  cairo_region_t *frame_bounds;
+  cairo_rectangle_int_t bounds;
+
+  if (!has_shadow (window))
+    {
+      clear_shadows (self);
+      return NULL;
+    }
+
+  frame_bounds = meta_window_get_frame_bounds (window);
+  if (!frame_bounds || cairo_region_is_empty (frame_bounds))
+    return NULL;
+
+  if (!self->shadow_shape_region ||
+      !cairo_region_equal (self->shadow_shape_region, frame_bounds))
+    {
+      g_clear_pointer (&self->shadow_shape_region, cairo_region_destroy);
+      g_clear_pointer (&self->shadow_shape, meta_window_shape_unref);
+      clear_shadows (self);
+
+      self->shadow_shape_region = cairo_region_copy (frame_bounds);
+      self->shadow_shape = meta_window_shape_new (self->shadow_shape_region);
+    }
+
+  if (!*shadow)
+    {
+      cairo_region_get_extents (self->shadow_shape_region, &bounds);
+      *shadow = meta_shadow_factory_get_shadow (self->shadow_factory,
+                                                self->shadow_shape,
+                                                bounds.width, bounds.height,
+                                                get_shadow_class (window),
+                                                appears_focused);
+    }
+
+  return *shadow;
+}
+
+static void
+get_shadow_bounds (MetaWindowActorWayland *self,
+                   MetaWindow             *window,
+                   MetaShadow             *shadow,
+                   gboolean                appears_focused,
+                   cairo_rectangle_int_t  *bounds)
+{
+  MetaShadowParams params;
+  cairo_rectangle_int_t shape_bounds;
+
+  cairo_region_get_extents (self->shadow_shape_region, &shape_bounds);
+  meta_shadow_factory_get_params (self->shadow_factory,
+                                  get_shadow_class (window), appears_focused,
+                                  &params);
+  meta_shadow_get_bounds (shadow,
+                          params.x_offset + shape_bounds.x,
+                          params.y_offset + shape_bounds.y,
+                          shape_bounds.width, shape_bounds.height,
+                          bounds);
+}
+
+static void
+meta_window_actor_wayland_paint (ClutterActor        *actor,
+                                 ClutterPaintContext *paint_context)
+{
+  MetaWindowActorWayland *self = META_WINDOW_ACTOR_WAYLAND (actor);
+  MetaWindow *window = meta_window_actor_get_meta_window (META_WINDOW_ACTOR (self));
+  gboolean appears_focused = window && meta_window_appears_focused (window);
+  MetaShadow *shadow = get_shadow (self, window, appears_focused);
+
+  if (shadow)
+    {
+      MetaShadowParams params;
+      cairo_rectangle_int_t shape_bounds, bounds;
+      cairo_region_t *clip;
+
+      cairo_region_get_extents (self->shadow_shape_region, &shape_bounds);
+      meta_shadow_factory_get_params (self->shadow_factory,
+                                      get_shadow_class (window),
+                                      appears_focused, &params);
+
+      /* Not under the frame, as for an X11 frame */
+      get_shadow_bounds (self, window, shadow, appears_focused, &bounds);
+      clip = cairo_region_create_rectangle (&bounds);
+      cairo_region_subtract (clip, self->shadow_shape_region);
+
+      meta_shadow_paint (shadow,
+                         clutter_paint_context_get_framebuffer (paint_context),
+                         params.x_offset + shape_bounds.x,
+                         params.y_offset + shape_bounds.y,
+                         shape_bounds.width, shape_bounds.height,
+                         (clutter_actor_get_paint_opacity (actor) *
+                          params.opacity * window->opacity) / (255 * 255),
+                         clip, TRUE);
+
+      cairo_region_destroy (clip);
+    }
+
+  CLUTTER_ACTOR_CLASS (meta_window_actor_wayland_parent_class)->paint (actor,
+                                                                       paint_context);
+}
+
+static gboolean
+meta_window_actor_wayland_get_paint_volume (ClutterActor       *actor,
+                                            ClutterPaintVolume *volume)
+{
+  MetaWindowActorWayland *self = META_WINDOW_ACTOR_WAYLAND (actor);
+  MetaWindow *window = meta_window_actor_get_meta_window (META_WINDOW_ACTOR (self));
+  const ClutterPaintVolume *children_volume;
+  gboolean appears_focused;
+  MetaShadow *shadow;
+
+  /* What the surfaces and the frame paint; Clutter's own get_paint_volume()
+   * gives up on an actor that paints itself */
+  children_volume = clutter_actor_get_default_paint_volume (actor);
+  if (!children_volume)
+    return FALSE;
+
+  clutter_paint_volume_union (volume, children_volume);
+
+  appears_focused = window && meta_window_appears_focused (window);
+  shadow = get_shadow (self, window, appears_focused);
+  if (shadow)
+    {
+      cairo_rectangle_int_t bounds;
+      ClutterActorBox box;
+
+      get_shadow_bounds (self, window, shadow, appears_focused, &bounds);
+      box.x1 = bounds.x;
+      box.y1 = bounds.y;
+      box.x2 = bounds.x + bounds.width;
+      box.y2 = bounds.y + bounds.height;
+      clutter_paint_volume_union_box (volume, &box);
+    }
+
+  return TRUE;
+}
+
 static void
 meta_window_actor_wayland_pre_paint (MetaWindowActor *actor)
 {
@@ -561,6 +759,12 @@ meta_window_actor_wayland_dispose (GObject *object)
   GList *l;
 
   destroy_frame_actor (self);
+
+  g_clear_signal_handler (&self->shadow_factory_changed_id,
+                          self->shadow_factory);
+  clear_shadows (self);
+  g_clear_pointer (&self->shadow_shape, meta_window_shape_unref);
+  g_clear_pointer (&self->shadow_shape_region, cairo_region_destroy);
 
   if (self->surface_container)
     {
@@ -686,7 +890,11 @@ static void
 meta_window_actor_wayland_class_init (MetaWindowActorWaylandClass *klass)
 {
   MetaWindowActorClass *window_actor_class = META_WINDOW_ACTOR_CLASS (klass);
+  ClutterActorClass *actor_class = CLUTTER_ACTOR_CLASS (klass);
   GObjectClass *object_class = G_OBJECT_CLASS (klass);
+
+  actor_class->paint = meta_window_actor_wayland_paint;
+  actor_class->get_paint_volume = meta_window_actor_wayland_get_paint_volume;
 
   window_actor_class->assign_surface_actor = meta_window_actor_wayland_assign_surface_actor;
   window_actor_class->frame_complete = meta_window_actor_wayland_frame_complete;
@@ -704,6 +912,11 @@ meta_window_actor_wayland_class_init (MetaWindowActorWaylandClass *klass)
 static void
 meta_window_actor_wayland_init (MetaWindowActorWayland *self)
 {
+  self->shadow_factory = meta_shadow_factory_get_default ();
+  self->shadow_factory_changed_id =
+    g_signal_connect_swapped (self->shadow_factory, "changed",
+                              G_CALLBACK (invalidate_shadow), self);
+
   self->surface_container =
     g_object_new (META_TYPE_SURFACE_CONTAINER_ACTOR_WAYLAND, NULL);
   self->surface_container->window_actor = META_WINDOW_ACTOR (self);
