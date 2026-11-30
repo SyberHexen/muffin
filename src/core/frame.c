@@ -224,6 +224,10 @@ meta_window_destroy_frame (MetaWindow *window)
 
   if (frame_is_wayland (frame))
     {
+      /* The pointer may be over the frame */
+      if (frame->current_cursor != META_CURSOR_NONE)
+        meta_frame_set_screen_cursor (frame, META_CURSOR_DEFAULT);
+
       meta_ui_frame_unmanage (frame->ui_frame);
       window->frame = NULL;
       g_clear_pointer (&window->frame_bounds, cairo_region_destroy);
@@ -571,11 +575,16 @@ meta_frame_set_screen_cursor (MetaFrame	*frame,
   if (cursor == frame->current_cursor)
     return;
 
-  /* A Wayland frame's cursor is the pointer's, set where it is handled */
-  if (frame_is_wayland (frame))
-    return;
-
   frame->current_cursor = cursor;
+
+  /* Over a Wayland window's frame, the pointer has no client surface: it
+   * shows the display's cursor */
+  if (frame_is_wayland (frame))
+    {
+      meta_display_set_cursor (frame->window->display, cursor);
+      return;
+    }
+
   x11_display = frame->window->display->x11_display;
 
   if (cursor == META_CURSOR_DEFAULT)

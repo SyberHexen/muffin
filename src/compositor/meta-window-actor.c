@@ -1192,6 +1192,23 @@ count_surface_actors (MetaWindowActor *self)
   return clutter_actor_get_n_children (CLUTTER_ACTOR (self));
 }
 
+/* Whether the window actor shows its main surface alone, at its origin:
+ * not with subsurfaces, nor inside a frame Muffin draws for a Wayland
+ * window */
+static gboolean
+shows_only_main_surface (MetaWindowActor *self)
+{
+  if (count_surface_actors (self) != 1)
+    return FALSE;
+
+#ifdef HAVE_WAYLAND
+  if (META_IS_WINDOW_ACTOR_WAYLAND (self))
+    return clutter_actor_get_n_children (CLUTTER_ACTOR (self)) == 1;
+#endif
+
+  return TRUE;
+}
+
 /* The scale windows are captured at for screen casts: that of the window's
  * buffer, so a cast shows it at the resolution the client drew it, as
  * meta_window_actor_get_image() does, and not at the actor's resource scale,
@@ -1317,7 +1334,7 @@ capture_needs_paint (MetaWindowActor *window_actor)
     meta_window_actor_get_instance_private (window_actor);
   MetaShapedTexture *stex = meta_surface_actor_get_texture (priv->surface);
 
-  return count_surface_actors (window_actor) != 1 ||
+  return !shows_only_main_surface (window_actor) ||
          meta_shaped_texture_should_get_via_offscreen (stex);
 }
 
@@ -1519,6 +1536,12 @@ screen_cast_window_iface_init (MetaScreenCastWindowInterface *iface)
 MetaWindowActor *
 meta_window_actor_from_actor (ClutterActor *actor)
 {
+#ifdef HAVE_WAYLAND
+  /* The frame of a Wayland window Muffin decorates */
+  if (META_IS_FRAME_ACTOR_WAYLAND (actor))
+    return META_WINDOW_ACTOR (clutter_actor_get_parent (actor));
+#endif
+
   if (!META_IS_SURFACE_ACTOR (actor))
     return NULL;
 
@@ -1670,7 +1693,7 @@ meta_window_actor_get_image (MetaWindowActor *self,
   clutter_actor_inhibit_culling (actor);
 
   stex = meta_surface_actor_get_texture (priv->surface);
-  if (count_surface_actors (self) == 1 &&
+  if (shows_only_main_surface (self) &&
       !meta_shaped_texture_should_get_via_offscreen (stex))
     {
       MetaRectangle *surface_clip = NULL;

@@ -29,35 +29,27 @@
 #include "meta/common.h"
 #include "x11/meta-x11-display-private.h"
 
-void meta_x11_wm_queue_frame_resize (MetaX11Display *x11_display,
-                                     Window          frame_xwindow);
+void meta_x11_wm_queue_frame_resize (MetaWindow *window);
 
-void meta_x11_wm_user_lower_and_unfocus (MetaX11Display *x11_display,
-                                         Window          frame_xwindow,
+void meta_x11_wm_user_lower_and_unfocus (MetaWindow     *window,
                                          uint32_t        timestamp);
 
-void meta_x11_wm_toggle_maximize (MetaX11Display *x11_display,
-                                  Window          frame_xwindow);
-void meta_x11_wm_toggle_maximize_horizontally (MetaX11Display *xdisplay,
-                                               Window          frame_xwindow);
-void meta_x11_wm_toggle_maximize_vertically (MetaX11Display *x11_display,
-                                             Window          frame_xwindow);
+void meta_x11_wm_toggle_maximize (MetaWindow *window);
+void meta_x11_wm_toggle_maximize_horizontally (MetaWindow *window);
+void meta_x11_wm_toggle_maximize_vertically (MetaWindow *window);
 
-void meta_x11_wm_show_window_menu (MetaX11Display     *x11_xdisplay,
-                                   Window              frame_xwindow,
+void meta_x11_wm_show_window_menu (MetaWindow         *window,
                                    MetaWindowMenuType  menu,
                                    int                 root_x,
                                    int                 root_y,
                                    uint32_t            timestamp);
 
-void meta_x11_wm_show_window_menu_for_rect (MetaX11Display     *x11_display,
-                                            Window              frame_xwindow,
+void meta_x11_wm_show_window_menu_for_rect (MetaWindow         *window,
                                             MetaWindowMenuType  menu,
                                             MetaRectangle      *rect,
                                             uint32_t            timestamp);
 
-gboolean meta_x11_wm_begin_grab_op (MetaX11Display *x11_display,
-                                    Window          frame_xwindow,
+gboolean meta_x11_wm_begin_grab_op (MetaWindow     *window,
                                     MetaGrabOp      op,
                                     gboolean        pointer_already_grabbed,
                                     gboolean        frame_action,
@@ -74,8 +66,7 @@ MetaGrabOp meta_x11_wm_get_grab_op (MetaX11Display *x11_display);
 void meta_x11_wm_grab_buttons  (MetaX11Display *x11_display,
                                 Window          frame_xwindow);
 
-void meta_x11_wm_set_screen_cursor (MetaX11Display *x11_display,
-                                    Window          frame_on_screen,
+void meta_x11_wm_set_screen_cursor (MetaWindow     *window,
                                     MetaCursor      cursor);
 
 #endif /* META_X11_WINDOW_CONTROL_H */
