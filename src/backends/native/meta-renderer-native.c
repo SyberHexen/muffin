@@ -1522,15 +1522,20 @@ meta_onscreen_native_flip_crtc (CoglOnscreen     *onscreen,
         }
 
       {
-        MetaFixed16Rectangle scanout_src;
-        gboolean scaled =
-          onscreen_native->next_fb_is_scanout && gpu_kms == render_gpu &&
+        MetaFixed16Rectangle scanout_src, scanout_dst;
+        gboolean is_scanout =
+          onscreen_native->next_fb_is_scanout && gpu_kms == render_gpu;
+        gboolean scaled = is_scanout &&
           meta_drm_buffer_get_scanout_src (onscreen_native->gbm.next_fb,
                                            &scanout_src);
+        gboolean placed = is_scanout &&
+          meta_drm_buffer_get_scanout_dst (onscreen_native->gbm.next_fb,
+                                           &scanout_dst);
 
         plane_assignment =
           meta_crtc_kms_assign_primary_plane_scaled (crtc, fb_id,
                                                      scaled ? &scanout_src : NULL,
+                                                     placed ? &scanout_dst : NULL,
                                                      kms_update);
       }
       /* A client buffer scanned out goes through the plane's color

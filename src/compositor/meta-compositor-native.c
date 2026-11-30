@@ -226,6 +226,8 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
           gboolean scanout_pq = FALSE;
           gboolean scanout_bt1886 = FALSE;
           graphene_rect_t src_rect;
+          graphene_rect_t dst_rect;
+          gboolean covers_view = TRUE;
           MetaRectangle view_layout;
           MetaWindowActor *window_actor = NULL;
           MetaWindow *window;
@@ -408,39 +410,51 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
             goto reconcile;
 
           /* The plane shows the part of the buffer the surface shows (its
-           * viewport's crop, or all of it), scaled to the whole CRTC: the
-           * surface has to cover the view. A video player's subsurface
-           * over a black background (see the window actor's scanout
-           * candidate) may not: one letterboxed is composited. */
+           * viewport's crop, or all of it), scaled to where the surface is
+           * on the CRTC. That is all of the view, but for a video player's
+           * subsurface over a black background (the only smaller surface
+           * the window actor's scanout candidate can be): one letterboxed
+           * covers part of it, and the CRTC's black background the rest. */
           reason = "buffer transformed or cropped outside it";
           if (!meta_wayland_surface_get_scanout_src_rect (surface, &src_rect))
             goto reconcile;
 
-          reason = "surface does not cover view";
+          reason = "surface not within view";
           {
             float x, y, width, height;
+            float view_scale = clutter_stage_view_get_scale (stage_view);
 
             clutter_actor_get_transformed_position (CLUTTER_ACTOR (surface_actor),
                                                     &x, &y);
             clutter_actor_get_transformed_size (CLUTTER_ACTOR (surface_actor),
                                                 &width, &height);
-            if (fabsf (x - view_layout.x) > 0.5f ||
-                fabsf (y - view_layout.y) > 0.5f ||
-                fabsf (width - view_layout.width) > 0.5f ||
-                fabsf (height - view_layout.height) > 0.5f)
+            x -= view_layout.x;
+            y -= view_layout.y;
+            if (x < -0.5f || y < -0.5f || width < 1.0f || height < 1.0f ||
+                x + width > view_layout.width + 0.5f ||
+                y + height > view_layout.height + 0.5f)
               {
                 g_snprintf (detail, sizeof (detail),
                             " (surface %.0f,%.0f %.0fx%.0f)",
                             x, y, width, height);
                 goto reconcile;
               }
+
+            dst_rect = GRAPHENE_RECT_INIT (roundf (x * view_scale),
+                                           roundf (y * view_scale),
+                                           roundf (width * view_scale),
+                                           roundf (height * view_scale));
+            covers_view = dst_rect.origin.x == 0.0f && dst_rect.origin.y == 0.0f &&
+                          dst_rect.size.width == crtc->config->mode->width &&
+                          dst_rect.size.height == crtc->config->mode->height;
           }
 
-          /* A legacy page flip keeps the plane's source rectangle */
+          /* A legacy page flip keeps the plane's rectangles */
           reason = "buffer not shown 1:1, with legacy KMS";
           if ((src_rect.origin.x != 0.0f || src_rect.origin.y != 0.0f ||
                src_rect.size.width != crtc->config->mode->width ||
-               src_rect.size.height != crtc->config->mode->height) &&
+               src_rect.size.height != crtc->config->mode->height ||
+               !covers_view) &&
               !meta_kms_device_uses_atomic_mode_setting (
                 meta_kms_crtc_get_device (meta_crtc_kms_get_kms_crtc (crtc))))
             {
@@ -527,6 +541,23 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
                     META_RENDERER_VIEW (stage_view)));
               meta_drm_buffer_set_scanout_src (META_DRM_BUFFER (scanout),
                                                &scanout_src);
+              if (covers_view)
+                {
+                  meta_drm_buffer_set_scanout_dst (META_DRM_BUFFER (scanout),
+                                                   NULL);
+                }
+              else
+                {
+                  MetaFixed16Rectangle scanout_dst = {
+                    .x = meta_fixed_16_from_double (dst_rect.origin.x),
+                    .y = meta_fixed_16_from_double (dst_rect.origin.y),
+                    .width = meta_fixed_16_from_double (dst_rect.size.width),
+                    .height = meta_fixed_16_from_double (dst_rect.size.height),
+                  };
+
+                  meta_drm_buffer_set_scanout_dst (META_DRM_BUFFER (scanout),
+                                                   &scanout_dst);
+                }
             }
           clutter_stage_view_assign_next_scanout (stage_view, scanout);
 
