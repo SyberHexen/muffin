@@ -77,6 +77,13 @@ typedef struct
 
   gboolean has_xrandr;
   int rr_event_base;
+
+  /* The XSETTINGS manager and the scale it tells X11 clients to draw at
+   * (Gdk/WindowScalingFactor), 0 if it tells none */
+  Atom xsettings_selection;
+  Atom xsettings_settings;
+  Window xsettings_owner;
+  int xsettings_window_scale;
 } MetaXWaylandManager;
 
 struct _MetaWaylandCompositor
