@@ -36,6 +36,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -197,6 +198,9 @@ struct _MetaKms
   GDBusConnection *rtkit_bus;
   uint32_t realtime_priority;
   int realtime_inhibitors;
+  /* Asking again while RealtimeKit is busy (system sleep) */
+  GSource *realtime_retry_source;
+  int realtime_retries;
 
   GList *devices;
 
@@ -927,6 +931,63 @@ request_realtime (MetaKms  *kms,
   return reply != NULL;
 }
 
+#define REALTIME_RETRY_INTERVAL_MS 1000
+#define REALTIME_MAX_RETRIES 10
+
+static void handle_realtime_refused (MetaKms      *kms,
+                                     const GError *error);
+
+/* RealtimeKit refuses requests while the system goes to sleep or wakes up
+ * (it takes real-time scheduling away from all threads, and gives it back
+ * to the ones it knows): that is no lasting refusal */
+static gboolean
+is_realtime_busy (const GError *error)
+{
+  return error && strstr (error->message, "Device or resource busy") != NULL;
+}
+
+static gboolean
+retry_realtime (gpointer user_data)
+{
+  MetaKms *kms = user_data;
+  g_autoptr (GError) error = NULL;
+
+  /* The end of the inhibition asks again */
+  if (!kms->rtkit_bus || kms->realtime_inhibitors > 0)
+    goto done;
+
+  if (request_realtime (kms, &error))
+    goto done;
+
+  if (is_realtime_busy (error) && ++kms->realtime_retries < REALTIME_MAX_RETRIES)
+    return G_SOURCE_CONTINUE;
+
+  g_warning ("KMS thread lost its real-time priority: %s", error->message);
+
+done:
+  g_clear_pointer (&kms->realtime_retry_source, g_source_unref);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+handle_realtime_refused (MetaKms      *kms,
+                         const GError *error)
+{
+  if (!is_realtime_busy (error))
+    {
+      g_warning ("KMS thread lost its real-time priority: %s", error->message);
+      return;
+    }
+
+  if (kms->realtime_retry_source)
+    return;
+
+  kms->realtime_retries = 0;
+  kms->realtime_retry_source = g_timeout_source_new (REALTIME_RETRY_INTERVAL_MS);
+  g_source_set_callback (kms->realtime_retry_source, retry_realtime, kms, NULL);
+  g_source_attach (kms->realtime_retry_source, g_main_context_get_thread_default ());
+}
+
 /**
  * meta_kms_inhibit_realtime_in_impl:
  *
@@ -973,7 +1034,7 @@ meta_kms_uninhibit_realtime_in_impl (MetaKms *kms)
     }
 
   if (!request_realtime (kms, &error))
-    g_warning ("KMS thread lost its real-time priority: %s", error->message);
+    handle_realtime_refused (kms, error);
 }
 
 /* Has RealtimeKit give the impl thread real-time scheduling (the highest
@@ -1053,6 +1114,11 @@ impl_thread_func (gpointer user_data)
 
   make_thread_realtime (kms);
   g_main_loop_run (kms->impl_loop);
+  if (kms->realtime_retry_source)
+    {
+      g_source_destroy (kms->realtime_retry_source);
+      g_clear_pointer (&kms->realtime_retry_source, g_source_unref);
+    }
   g_clear_object (&kms->rtkit_bus);
 
   g_main_context_pop_thread_default (kms->impl_context);
