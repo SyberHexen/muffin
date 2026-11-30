@@ -228,8 +228,8 @@ struct _MetaDisplay
   MetaSoundPlayer *sound_player;
 
   MetaSelectionSource *selection_source;
-  GBytes *saved_clipboard;
-  gchar *saved_clipboard_mimetype;
+  GPtrArray *saved_clipboard;
+  guint saved_clipboard_serial;
   MetaSelection *selection;
 
   gboolean desklets_above;
