@@ -23,11 +23,14 @@
 
 #include "meta/meta-selection-source-memory.h"
 
+#include "core/meta-selection-source-memory-private.h"
+
 struct _MetaSelectionSourceMemory
 {
   MetaSelectionSource parent_instance;
-  char *mimetype;
-  GBytes *content;
+  /* The formats, most preferred first: char * and GBytes * at the same index */
+  GPtrArray *mimetypes;
+  GPtrArray *contents;
 };
 
 G_DEFINE_TYPE (MetaSelectionSourceMemory,
@@ -44,8 +47,15 @@ meta_selection_source_memory_read_async (MetaSelectionSource *source,
   MetaSelectionSourceMemory *source_mem = META_SELECTION_SOURCE_MEMORY (source);
   GInputStream *stream;
   g_autoptr (GTask) task = NULL;
+  guint i;
 
-  if (g_strcmp0 (mimetype, source_mem->mimetype) != 0)
+  for (i = 0; i < source_mem->mimetypes->len; i++)
+    {
+      if (g_strcmp0 (mimetype, g_ptr_array_index (source_mem->mimetypes, i)) == 0)
+        break;
+    }
+
+  if (i == source_mem->mimetypes->len)
     {
       g_task_report_new_error (source, callback, user_data,
                                meta_selection_source_memory_read_async,
@@ -57,7 +67,7 @@ meta_selection_source_memory_read_async (MetaSelectionSource *source,
   task = g_task_new (source, cancellable, callback, user_data);
   g_task_set_source_tag (task, meta_selection_source_memory_read_async);
 
-  stream = g_memory_input_stream_new_from_bytes (source_mem->content);
+  stream = g_memory_input_stream_new_from_bytes (g_ptr_array_index (source_mem->contents, i));
   g_task_return_pointer (task, stream, g_object_unref);
 }
 
@@ -75,11 +85,16 @@ static GList *
 meta_selection_source_memory_get_mimetypes (MetaSelectionSource *source)
 {
   MetaSelectionSourceMemory *source_mem = META_SELECTION_SOURCE_MEMORY (source);
+  GList *mimetypes = NULL;
+  guint i;
 
-  if (!source_mem->mimetype)
-    return NULL;
+  for (i = source_mem->mimetypes->len; i > 0; i--)
+    {
+      mimetypes = g_list_prepend (mimetypes,
+                                  g_strdup (g_ptr_array_index (source_mem->mimetypes, i - 1)));
+    }
 
-  return g_list_prepend (NULL, g_strdup (source_mem->mimetype));
+  return mimetypes;
 }
 
 static void
@@ -87,8 +102,8 @@ meta_selection_source_memory_finalize (GObject *object)
 {
   MetaSelectionSourceMemory *source_mem = META_SELECTION_SOURCE_MEMORY (object);
 
-  g_clear_pointer (&source_mem->content, g_bytes_unref);
-  g_free (source_mem->mimetype);
+  g_clear_pointer (&source_mem->contents, g_ptr_array_unref);
+  g_clear_pointer (&source_mem->mimetypes, g_ptr_array_unref);
 
   G_OBJECT_CLASS (meta_selection_source_memory_parent_class)->finalize (object);
 }
@@ -109,6 +124,17 @@ meta_selection_source_memory_class_init (MetaSelectionSourceMemoryClass *klass)
 static void
 meta_selection_source_memory_init (MetaSelectionSourceMemory *source)
 {
+  source->mimetypes = g_ptr_array_new_with_free_func (g_free);
+  source->contents = g_ptr_array_new_with_free_func ((GDestroyNotify) g_bytes_unref);
+}
+
+static void
+add_format (MetaSelectionSourceMemory *source,
+            const char                *mimetype,
+            GBytes                    *content)
+{
+  g_ptr_array_add (source->mimetypes, g_strdup (mimetype));
+  g_ptr_array_add (source->contents, g_bytes_ref (content));
 }
 
 MetaSelectionSource *
@@ -121,8 +147,35 @@ meta_selection_source_memory_new (const char  *mimetype,
   g_return_val_if_fail (content != NULL, NULL);
 
   source = g_object_new (META_TYPE_SELECTION_SOURCE_MEMORY, NULL);
-  source->mimetype = g_strdup (mimetype);
-  source->content = g_bytes_ref (content);
+  add_format (source, mimetype, content);
+
+  return META_SELECTION_SOURCE (source);
+}
+
+/*
+ * meta_selection_source_memory_new_for_formats:
+ * @mimetypes: (element-type utf8): the mimetypes, most preferred first
+ * @contents: (element-type GBytes): the content for each of @mimetypes
+ *
+ * Returns: a source offering the same content in several formats
+ */
+MetaSelectionSource *
+meta_selection_source_memory_new_for_formats (GPtrArray *mimetypes,
+                                              GPtrArray *contents)
+{
+  MetaSelectionSourceMemory *source;
+  guint i;
+
+  g_return_val_if_fail (mimetypes->len > 0, NULL);
+  g_return_val_if_fail (mimetypes->len == contents->len, NULL);
+
+  source = g_object_new (META_TYPE_SELECTION_SOURCE_MEMORY, NULL);
+  for (i = 0; i < mimetypes->len; i++)
+    {
+      add_format (source,
+                  g_ptr_array_index (mimetypes, i),
+                  g_ptr_array_index (contents, i));
+    }
 
   return META_SELECTION_SOURCE (source);
 }
