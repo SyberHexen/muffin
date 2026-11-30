@@ -27,6 +27,8 @@
 #include "wayland/meta-window-wayland.h"
 
 #include <errno.h>
+#include <gio/gdesktopappinfo.h>
+#include <gtk/gtk.h>
 #include <string.h>
 
 #include "backends/meta-backend-private.h"
@@ -39,6 +41,7 @@
 #include "core/frame.h"
 #include "core/window-private.h"
 #include "meta/meta-x11-errors.h"
+#include "ui/theme-private.h"
 #include "wayland/meta-wayland-actor-surface.h"
 #include "wayland/meta-wayland-layer-shell.h"
 #include "wayland/meta-wayland-private.h"
@@ -830,6 +833,16 @@ on_window_shown (MetaWindow *window)
     meta_compositor_sync_updates_frozen (window->display->compositor, window);
 }
 
+static void queue_icon_update (MetaWindow *window);
+
+static void
+on_icon_source_changed (MetaWindow *window,
+                        GParamSpec *pspec,
+                        gpointer    user_data)
+{
+  queue_icon_update (window);
+}
+
 static void
 meta_window_wayland_init (MetaWindowWayland *wl_window)
 {
@@ -841,6 +854,14 @@ meta_window_wayland_init (MetaWindowWayland *wl_window)
                     G_CALLBACK (appears_focused_changed), NULL);
   g_signal_connect (window, "shown",
                     G_CALLBACK (on_window_shown), NULL);
+
+  /* What names the window's icon (see get_named_icon()) */
+  g_signal_connect (window, "notify::wm-class",
+                    G_CALLBACK (on_icon_source_changed), NULL);
+  g_signal_connect (window, "notify::gtk-application-id",
+                    G_CALLBACK (on_icon_source_changed), NULL);
+  g_signal_connect (window, "notify::icon-name",
+                    G_CALLBACK (on_icon_source_changed), NULL);
 }
 
 static void
@@ -952,12 +973,76 @@ meta_window_wayland_unmap (MetaWindow *window)
 {
 }
 
+/* The icon a Wayland client names rather than sends: the icon name it
+ * gives, or the icon of its desktop file, which its GTK application id or
+ * its app id name (xdg-shell) */
+static GIcon *
+get_named_icon (MetaWindow *window)
+{
+  const char *ids[] = { window->gtk_application_id, window->res_class };
+  int i;
+
+  if (window->theme_icon_name)
+    return g_icon_new_for_string (window->theme_icon_name, NULL);
+
+  for (i = 0; i < G_N_ELEMENTS (ids); i++)
+    {
+      g_autofree char *desktop_id = NULL;
+      g_autoptr (GDesktopAppInfo) app_info = NULL;
+      GIcon *app_icon;
+
+      if (!ids[i] || !*ids[i])
+        continue;
+
+      desktop_id = g_strconcat (ids[i], ".desktop", NULL);
+      app_info = g_desktop_app_info_new (desktop_id);
+      if (!app_info)
+        continue;
+
+      app_icon = g_app_info_get_icon (G_APP_INFO (app_info));
+      if (app_icon)
+        return g_object_ref (app_icon);
+    }
+
+  return NULL;
+}
+
+/* @size in logical pixels, drawn at @scale */
+static cairo_surface_t *
+load_named_icon (GIcon *gicon,
+                 int    size,
+                 int    scale)
+{
+  g_autoptr (GtkIconInfo) info = NULL;
+
+  if (!gdk_screen_get_default ())
+    return NULL;
+
+  info = gtk_icon_theme_lookup_by_gicon_for_scale (gtk_icon_theme_get_default (),
+                                                   gicon, size, scale,
+                                                   GTK_ICON_LOOKUP_FORCE_SIZE);
+  if (!info)
+    return NULL;
+
+  return gtk_icon_info_load_surface (info, NULL, NULL);
+}
+
+static void
+queue_icon_update (MetaWindow *window)
+{
+  MetaWindowWayland *wl_window = META_WINDOW_WAYLAND (window);
+
+  wl_window->icon_dirty = TRUE;
+  meta_window_queue (window, META_QUEUE_UPDATE_ICON);
+}
+
 static gboolean
 meta_window_wayland_update_icon (MetaWindow       *window,
                                  cairo_surface_t **icon,
                                  cairo_surface_t **mini_icon)
 {
   MetaWindowWayland *wl_window = META_WINDOW_WAYLAND (window);
+  g_autoptr (GIcon) named_icon = NULL;
 
   /* The caller always consumes *icon and *mini_icon when this returns TRUE, and
    * also when called with force=TRUE regardless of the return value, so both
@@ -971,10 +1056,26 @@ meta_window_wayland_update_icon (MetaWindow       *window,
 
   wl_window->icon_dirty = FALSE;
 
-  if (wl_window->icon)
-    *icon = cairo_surface_reference (wl_window->icon);
-  if (wl_window->mini_icon)
-    *mini_icon = cairo_surface_reference (wl_window->mini_icon);
+  /* The icon the client sent, as an X11 client's _NET_WM_ICON */
+  if (wl_window->icon || wl_window->mini_icon)
+    {
+      if (wl_window->icon)
+        *icon = cairo_surface_reference (wl_window->icon);
+      if (wl_window->mini_icon)
+        *mini_icon = cairo_surface_reference (wl_window->mini_icon);
+
+      return TRUE;
+    }
+
+  /* Otherwise the icon it names; the mini icon goes in its frame, drawn at
+   * the theme's scale */
+  named_icon = get_named_icon (window);
+  if (named_icon)
+    {
+      *icon = load_named_icon (named_icon, META_ICON_WIDTH, 1);
+      *mini_icon = load_named_icon (named_icon, META_MINI_ICON_WIDTH,
+                                    meta_theme_get_window_scaling_factor ());
+    }
 
   return TRUE;
 }
