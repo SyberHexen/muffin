@@ -2632,6 +2632,7 @@ add_plane_assignment (AtomicCommit            *commit,
                                           commit->adev->fd, commit->req,
                                           commit->blobs,
                                           plane_assignment->color,
+                                          plane_assignment->yuv_matrix,
                                           &color_added, error))
         return FALSE;
 

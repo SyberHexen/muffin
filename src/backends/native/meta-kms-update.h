@@ -111,6 +111,9 @@ MetaKmsPlaneAssignment * meta_kms_update_assign_plane (MetaKmsUpdate          *u
 void meta_kms_plane_assignment_set_color (MetaKmsPlaneAssignment *plane_assignment,
                                           MetaKmsPlaneColor       color);
 
+void meta_kms_plane_assignment_set_yuv_matrix (MetaKmsPlaneAssignment *plane_assignment,
+                                               MetaKmsYuvMatrix        matrix);
+
 MetaKmsPlaneAssignment * meta_kms_update_unassign_plane (MetaKmsUpdate *update,
                                                          MetaKmsCrtc   *crtc,
                                                          MetaKmsPlane  *plane);

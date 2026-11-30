@@ -66,6 +66,7 @@
 #include "backends/native/meta-crtc-kms.h"
 #include "backends/native/meta-kms-crtc.h"
 #include "backends/native/meta-kms-device.h"
+#include "backends/native/meta-kms-plane.h"
 #include "backends/native/meta-drm-buffer-gbm.h"
 #include "backends/native/meta-gpu-kms.h"
 #include "backends/native/meta-renderer-native.h"
@@ -738,10 +739,11 @@ drm_format_to_scanout_format (uint32_t drm_format)
 }
 
 /*
- * Whether @drm_format is a YCbCr one. Scanned out, the plane would convert
- * it to RGB with its own defaults (KMS COLOR_ENCODING and COLOR_RANGE),
- * not the coefficients and range the client gave (wp_color_representation_v1)
- * or the conversion composited buffers get: such buffers are composited.
+ * Whether @drm_format is a YCbCr one. Scanned out, the plane converts it to
+ * R'G'B', with the conversion composited buffers get (the coefficients and
+ * range the client gave with wp_color_representation_v1) only where its
+ * color pipeline lets us choose it (see get_scanout_yuv_matrix()); the
+ * others are composited.
  */
 static gboolean
 is_yuv_format (uint32_t drm_format)
@@ -783,6 +785,54 @@ is_yuv_format (uint32_t drm_format)
     default:
       return FALSE;
     }
+}
+
+/*
+ * The conversion a YCbCr buffer gets composited (see convert_yuv_texture()),
+ * as the plane's: NV12 and P010, the YCbCr formats we import, with
+ * coefficients KMS has a matrix for. META_KMS_YUV_MATRIX_NONE otherwise.
+ */
+static MetaKmsYuvMatrix
+get_scanout_yuv_matrix (MetaWaylandDmaBufBuffer *dma_buf)
+{
+  gboolean is_p010 = dma_buf->drm_format == DRM_FORMAT_P010;
+  float kr = is_p010 ? 0.2627f : 0.2126f;
+  gboolean full_range = FALSE;
+
+  if (dma_buf->drm_format != DRM_FORMAT_NV12 && !is_p010)
+    return META_KMS_YUV_MATRIX_NONE;
+
+  if (dma_buf->has_yuv_conversion)
+    {
+      kr = dma_buf->yuv_kr;
+      full_range = dma_buf->yuv_full_range;
+    }
+
+  if (fabsf (kr - 0.299f) < 0.001f)
+    return full_range ? META_KMS_YUV_MATRIX_BT601_FULL :
+                        META_KMS_YUV_MATRIX_BT601_LIMITED;
+  else if (fabsf (kr - 0.2126f) < 0.001f)
+    return full_range ? META_KMS_YUV_MATRIX_BT709_FULL :
+                        META_KMS_YUV_MATRIX_BT709_LIMITED;
+  else if (fabsf (kr - 0.2627f) < 0.001f)
+    return full_range ? META_KMS_YUV_MATRIX_BT2020_FULL :
+                        META_KMS_YUV_MATRIX_BT2020_LIMITED;
+
+  return META_KMS_YUV_MATRIX_NONE;
+}
+
+/* The plane a scanout flip on @crtc uses, if atomic commits can set its
+ * color pipeline for each buffer */
+static MetaKmsPlane *
+get_atomic_primary_plane (MetaCrtc *crtc)
+{
+  MetaKmsCrtc *kms_crtc = meta_crtc_kms_get_kms_crtc (crtc);
+  MetaKmsDevice *device = meta_kms_crtc_get_device (kms_crtc);
+
+  if (!meta_kms_device_uses_atomic_mode_setting (device))
+    return NULL;
+
+  return meta_kms_device_get_primary_plane_for (device, kms_crtc);
 }
 
 static struct gbm_bo *
@@ -863,6 +913,7 @@ meta_wayland_dma_buf_try_acquire_scanout (MetaWaylandDmaBufBuffer *dma_buf,
   gboolean use_modifier;
   g_autoptr (GError) error = NULL;
   MetaDrmBufferGbm *fb;
+  MetaKmsYuvMatrix yuv_matrix = META_KMS_YUV_MATRIX_NONE;
 
   for (n_planes = 0; n_planes < META_WAYLAND_DMA_BUF_MAX_FDS; n_planes++)
     {
@@ -870,8 +921,19 @@ meta_wayland_dma_buf_try_acquire_scanout (MetaWaylandDmaBufBuffer *dma_buf,
         break;
     }
 
-  if (is_yuv_format (dma_buf->drm_format) || dma_buf->scanout_failed)
+  if (dma_buf->scanout_failed)
     return NULL;
+
+  /* Converted by the plane as it would be composited, or composited */
+  if (is_yuv_format (dma_buf->drm_format))
+    {
+      MetaCrtc *crtc = meta_onscreen_native_get_crtc (onscreen);
+      MetaKmsPlane *plane = crtc ? get_atomic_primary_plane (crtc) : NULL;
+
+      yuv_matrix = get_scanout_yuv_matrix (dma_buf);
+      if (!plane || !meta_kms_plane_supports_yuv_matrix (plane, yuv_matrix))
+        return NULL;
+    }
 
   drm_format = drm_format_to_scanout_format (dma_buf->drm_format);
   drm_modifier = dma_buf->drm_modifier;
@@ -904,6 +966,8 @@ meta_wayland_dma_buf_try_acquire_scanout (MetaWaylandDmaBufBuffer *dma_buf,
       gbm_bo_destroy (gbm_bo);
       return NULL;
   }
+
+  meta_drm_buffer_set_yuv_matrix (META_DRM_BUFFER (fb), yuv_matrix);
 
   return COGL_SCANOUT (fb);
 #else
@@ -1436,8 +1500,17 @@ scanout_tranche_accepts_format (MetaCrtc                *crtc,
 {
   uint32_t scanout_format = drm_format_to_scanout_format (format->drm_format);
 
+  /* YCbCr formats we import, where the plane converts them with the
+   * client's matrix (see meta_wayland_dma_buf_try_acquire_scanout()) */
   if (is_yuv_format (format->drm_format))
-    return FALSE;
+    {
+      MetaKmsPlane *plane = get_atomic_primary_plane (crtc);
+
+      if ((format->drm_format != DRM_FORMAT_NV12 &&
+           format->drm_format != DRM_FORMAT_P010) ||
+          !plane || !meta_kms_plane_supports_yuv (plane))
+        return FALSE;
+    }
 
   if (format->drm_modifier == DRM_FORMAT_MOD_INVALID)
     return scanout_format == onscreen_format &&
