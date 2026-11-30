@@ -503,9 +503,15 @@ meta_window_wayland_move_resize_internal (MetaWindow                *window,
       /* The window actor covers the frame with its invisible borders, as an
        * X11 frame window does; the surfaces are placed in it (see
        * meta_window_actor_wayland_sync_surface_container()) */
+      int old_buffer_width = window->buffer_rect.width;
+      int old_buffer_height = window->buffer_rect.height;
+      gboolean new_borders;
+
       meta_frame_calc_borders (window->frame, &borders);
+      new_borders =
+        memcmp (&borders, &wl_window->frame_borders, sizeof (borders)) != 0;
       /* New borders place the client anew in the same buffer rect */
-      if (memcmp (&borders, &wl_window->frame_borders, sizeof (borders)) != 0)
+      if (new_borders)
         *result |= META_MOVE_RESIZE_RESULT_RESIZED;
       wl_window->frame_borders = borders;
       new_buffer_x = new_x - borders.invisible.left;
@@ -514,6 +520,12 @@ meta_window_wayland_move_resize_internal (MetaWindow                *window,
                                   borders.invisible.left + borders.invisible.right;
       window->buffer_rect.height = window->rect.height +
                                    borders.invisible.top + borders.invisible.bottom;
+
+      /* The frame's shape (its bounds, which its shadow follows) */
+      if (new_borders ||
+          window->buffer_rect.width != old_buffer_width ||
+          window->buffer_rect.height != old_buffer_height)
+        *result |= META_MOVE_RESIZE_RESULT_FRAME_SHAPE_CHANGED;
       window->frame->rect = window->rect;
       meta_frame_sync_to_window (window->frame, TRUE);
     }
