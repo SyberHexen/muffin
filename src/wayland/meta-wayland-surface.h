@@ -121,6 +121,10 @@ struct _MetaWaylandSurfaceState
   gboolean has_target_time;
   int64_t target_time_us;
 
+  /* xwayland_surface_v1: the serial of the X11 window to associate, 0 if
+   * none */
+  uint64_t xwayland_serial;
+
   /* wp_tearing_control_v1 */
   gboolean has_new_tearing_hint;
   gboolean tearing_async;
@@ -185,6 +189,9 @@ typedef struct _MetaWaylandBufferRef
 struct _MetaWaylandSurface
 {
   GObject parent;
+
+  /* xwayland_surface_v1: the serial it was associated by, 0 if none */
+  uint64_t xwayland_serial;
 
   /* Generic stuff */
   struct wl_resource *resource;

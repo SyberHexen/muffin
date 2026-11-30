@@ -1544,6 +1544,15 @@ handle_other_xevent (MetaX11Display *x11_display,
               meta_xwayland_handle_wl_surface_id (window, surface_id);
             }
           else if (event->xclient.message_type ==
+                   x11_display->atom_WL_SURFACE_SERIAL)
+            {
+              uint64_t serial =
+                ((uint64_t) (uint32_t) event->xclient.data.l[1]) << 32 |
+                (uint32_t) event->xclient.data.l[0];
+
+              meta_xwayland_handle_wl_surface_serial (window, serial);
+            }
+          else if (event->xclient.message_type ==
                    x11_display->atom__XWAYLAND_MAY_GRAB_KEYBOARD)
             {
               if (meta_is_wayland_compositor ())

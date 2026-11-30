@@ -537,6 +537,8 @@ if have_wayland
     'wayland/meta-wayland-presentation-time.h',
     'wayland/meta-wayland-tearing-control.c',
     'wayland/meta-wayland-tearing-control.h',
+    'wayland/meta-wayland-xwayland-shell.c',
+    'wayland/meta-wayland-xwayland-shell.h',
     'wayland/meta-wayland-idle-notify.c',
     'wayland/meta-wayland-idle-inhibit.c',
     'wayland/meta-wayland-idle-inhibit.h',
@@ -887,6 +889,7 @@ if have_wayland
     ['xdg-toplevel-icon-v1', 'private', ],
     ['xapp-shell', 'private', ],
     ['xwayland-keyboard-grab', 'unstable', 'v1', ],
+    ['xwayland-shell', 'staging', 'v1', ],
     ['wayland-drm', 'private', ],
     ['ext-idle-notify', 'staging', 'v1', ],
   ]
