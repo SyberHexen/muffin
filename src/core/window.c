@@ -4638,7 +4638,18 @@ meta_window_move_resize_internal (MetaWindow          *window,
       g_signal_emit (window, window_signals[SIZE_CHANGED], 0);
     }
 
-  if (moved_or_resized || did_placement)
+  /* The unconstrained rect is what the window asks for, the geometry it
+   * goes back to (unmaximizing, untiling) and what is carried over to another
+   * monitor. A Wayland client acking a configuration takes its geometry as
+   * such only while floating: acking a maximized, fullscreen or tiled one, it
+   * would replace the window's own geometry with the monitor's (an
+   * unmaximize after a move to another monitor went to its corner). The same
+   * rule as Mutter's META_MOVE_RESIZE_RESULT_UPDATE_UNCONSTRAINED. */
+  if (did_placement ||
+      (moved_or_resized &&
+       (!(flags & META_MOVE_RESIZE_WAYLAND_FINISH_MOVE_RESIZE) ||
+        (!window->maximized_horizontally && !window->maximized_vertically &&
+         !window->fullscreen && window->tile_mode == META_TILE_NONE))))
     window->unconstrained_rect = unconstrained_rect;
 
   if ((moved_or_resized ||
