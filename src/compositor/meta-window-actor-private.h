@@ -24,6 +24,7 @@ struct _MetaWindowActorClass
                              gboolean         skip_sync_delay);
 
   void (*pre_paint) (MetaWindowActor *actor);
+  void (*before_paint) (MetaWindowActor *actor);
   void (*post_paint) (MetaWindowActor *actor);
   void (*queue_destroy) (MetaWindowActor *actor);
   void (*set_frozen) (MetaWindowActor *actor,
@@ -56,6 +57,7 @@ void meta_window_actor_size_change   (MetaWindowActor *self,
                                       MetaRectangle   *old_buffer_rect);
 
 void meta_window_actor_pre_paint      (MetaWindowActor    *self);
+void meta_window_actor_before_paint   (MetaWindowActor    *self);
 void meta_window_actor_post_paint     (MetaWindowActor    *self);
 void meta_window_actor_frame_complete (MetaWindowActor    *self,
                                        ClutterFrameInfo   *frame_info,

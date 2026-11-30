@@ -1265,6 +1265,14 @@ meta_window_actor_x11_pre_paint (MetaWindowActor *actor)
   MetaWindowActorX11 *actor_x11 = META_WINDOW_ACTOR_X11 (actor);
 
   handle_updates (actor_x11);
+}
+
+/* Only now is it known which monitors this update draws: before it (in
+ * pre_paint, which comes ahead of that choice) they're the last update's */
+static void
+meta_window_actor_x11_before_paint (MetaWindowActor *actor)
+{
+  MetaWindowActorX11 *actor_x11 = META_WINDOW_ACTOR_X11 (actor);
 
   assign_frame_counter_to_frames (actor_x11);
 }
@@ -1666,6 +1674,7 @@ meta_window_actor_x11_class_init (MetaWindowActorX11Class *klass)
   window_actor_class->assign_surface_actor = meta_window_actor_x11_assign_surface_actor;
   window_actor_class->queue_frame_drawn = meta_window_actor_x11_queue_frame_drawn;
   window_actor_class->pre_paint = meta_window_actor_x11_pre_paint;
+  window_actor_class->before_paint = meta_window_actor_x11_before_paint;
   window_actor_class->post_paint = meta_window_actor_x11_post_paint;
   window_actor_class->queue_destroy = meta_window_actor_x11_queue_destroy;
   window_actor_class->set_frozen = meta_window_actor_x11_set_frozen;
