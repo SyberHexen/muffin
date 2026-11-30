@@ -30,6 +30,7 @@
 #include <glib-unix.h>
 #include <glib.h>
 #include <math.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #if defined(HAVE_SYS_RANDOM)
@@ -39,6 +40,7 @@
 #endif
 #include <unistd.h>
 #include <X11/Xauth.h>
+#include <X11/extensions/Xfixes.h>
 #include <X11/extensions/Xrandr.h>
 
 #include "backends/meta-backend-private.h"
@@ -52,6 +54,7 @@
 #include "meta/meta-x11-errors.h"
 #include "wayland/meta-xwayland-surface.h"
 #include "x11/meta-x11-display-private.h"
+#include "x11/window-x11.h"
 
 #ifdef HAVE_XWAYLAND_LISTENFD
 #define XWAYLAND_LISTENFD "-listenfd"
@@ -984,6 +987,247 @@ meta_xwayland_handle_xrandr_event (MetaX11Display *x11_display,
   return TRUE;
 }
 
+/*
+ * X11 clients learn the scale they draw at from the XSETTINGS manager
+ * (Gdk/WindowScalingFactor), which takes it from our legacy-ui-scaling-factor
+ * after the monitors changed. GTK keeps a window's size in its own units
+ * across a scale change and reads the geometry we give it in the scale it
+ * has, so X11 windows get their geometry in a new scale only once the
+ * manager announced it (window-x11.c); this tracks what it announces.
+ */
+
+static uint32_t
+xsettings_card32 (const guchar *data,
+                  gboolean      msb_first)
+{
+  uint32_t value;
+
+  memcpy (&value, data, sizeof value);
+  return msb_first ? GUINT32_FROM_BE (value) : GUINT32_FROM_LE (value);
+}
+
+static uint16_t
+xsettings_card16 (const guchar *data,
+                  gboolean      msb_first)
+{
+  uint16_t value;
+
+  memcpy (&value, data, sizeof value);
+  return msb_first ? GUINT16_FROM_BE (value) : GUINT16_FROM_LE (value);
+}
+
+/* Gdk/WindowScalingFactor in an _XSETTINGS_SETTINGS value, 0 without it */
+static int
+parse_xsettings_window_scale (const guchar  *data,
+                              unsigned long  length)
+{
+  static const char name[] = "Gdk/WindowScalingFactor";
+  gboolean msb_first;
+  unsigned long offset;
+  uint32_t n_settings, i;
+
+  if (length < 12)
+    return 0;
+
+  msb_first = data[0] == MSBFirst;
+  n_settings = xsettings_card32 (data + 8, msb_first);
+  offset = 12;
+
+  for (i = 0; i < n_settings; i++)
+    {
+      uint8_t type;
+      uint16_t name_length;
+      unsigned long padded_name_length;
+      const guchar *setting_name;
+
+      if (length - offset < 4)
+        return 0;
+
+      type = data[offset];
+      name_length = xsettings_card16 (data + offset + 2, msb_first);
+      padded_name_length = (name_length + 3) & ~3ul;
+      offset += 4;
+
+      /* The name, then the serial of its last change */
+      if (length - offset < padded_name_length + 4)
+        return 0;
+
+      setting_name = data + offset;
+      offset += padded_name_length + 4;
+
+      switch (type)
+        {
+        case 0: /* XSettingsTypeInteger */
+          if (length - offset < 4)
+            return 0;
+
+          if (name_length == sizeof name - 1 &&
+              memcmp (setting_name, name, name_length) == 0)
+            return (int32_t) xsettings_card32 (data + offset, msb_first);
+
+          offset += 4;
+          break;
+        case 1: /* XSettingsTypeString */
+          {
+            unsigned long padded_value_length;
+
+            if (length - offset < 4)
+              return 0;
+
+            padded_value_length =
+              ((unsigned long) xsettings_card32 (data + offset, msb_first) + 3) & ~3ul;
+            offset += 4;
+
+            if (length - offset < padded_value_length)
+              return 0;
+
+            offset += padded_value_length;
+            break;
+          }
+        case 2: /* XSettingsTypeColor */
+          if (length - offset < 8)
+            return 0;
+
+          offset += 8;
+          break;
+        default:
+          return 0;
+        }
+    }
+
+  return 0;
+}
+
+static void
+update_xsettings_window_scale (MetaXWaylandManager *manager,
+                               MetaX11Display      *x11_display)
+{
+  Display *xdisplay = meta_x11_display_get_xdisplay (x11_display);
+  int scale = 0;
+
+  if (manager->xsettings_owner != None)
+    {
+      Atom type;
+      int format;
+      unsigned long n_items, bytes_after;
+      guchar *data = NULL;
+      int result;
+
+      meta_x11_error_trap_push (x11_display);
+      result = XGetWindowProperty (xdisplay, manager->xsettings_owner,
+                                   manager->xsettings_settings,
+                                   0, G_MAXLONG, False,
+                                   manager->xsettings_settings,
+                                   &type, &format, &n_items, &bytes_after,
+                                   &data);
+      if (meta_x11_error_trap_pop_with_return (x11_display) != Success ||
+          result != Success)
+        data = NULL;
+
+      if (data && type == manager->xsettings_settings && format == 8)
+        scale = parse_xsettings_window_scale (data, n_items);
+
+      if (data)
+        XFree (data);
+    }
+
+  if (scale == manager->xsettings_window_scale)
+    return;
+
+  manager->xsettings_window_scale = scale;
+
+  if (meta_xwayland_x11_clients_know_scale (meta_xwayland_get_effective_scale ()))
+    {
+      GSList *windows, *l;
+
+      windows = meta_display_list_windows (x11_display->display,
+                                           META_LIST_DEFAULT);
+      for (l = windows; l; l = l->next)
+        {
+          MetaWindow *window = l->data;
+
+          if (window->client_type == META_WINDOW_CLIENT_TYPE_X11)
+            meta_window_x11_sync_protocol_scale (window);
+        }
+      g_slist_free (windows);
+    }
+}
+
+static void
+update_xsettings_owner (MetaXWaylandManager *manager,
+                        MetaX11Display      *x11_display)
+{
+  Display *xdisplay = meta_x11_display_get_xdisplay (x11_display);
+  Window owner;
+
+  meta_x11_error_trap_push (x11_display);
+  owner = XGetSelectionOwner (xdisplay, manager->xsettings_selection);
+  if (owner != None)
+    {
+      XWindowAttributes attributes;
+
+      /* The event mask is per connection, and GDK selects on the manager's
+       * window too: add to its mask rather than replace it */
+      if (XGetWindowAttributes (xdisplay, owner, &attributes))
+        XSelectInput (xdisplay, owner,
+                      attributes.your_event_mask | PropertyChangeMask);
+    }
+  if (meta_x11_error_trap_pop_with_return (x11_display) != Success)
+    owner = None;
+
+  manager->xsettings_owner = owner;
+  update_xsettings_window_scale (manager, x11_display);
+}
+
+/* Returns whether @xevent was ours alone (not GDK's) */
+gboolean
+meta_xwayland_handle_xsettings_event (MetaX11Display *x11_display,
+                                      XEvent         *xevent)
+{
+  MetaWaylandCompositor *compositor = meta_wayland_compositor_get_default ();
+  MetaXWaylandManager *manager = &compositor->xwayland_manager;
+
+  if (manager->xsettings_selection == None)
+    return FALSE;
+
+  if (xevent->type - x11_display->xfixes_event_base == XFixesSelectionNotify)
+    {
+      XFixesSelectionNotifyEvent *event = (XFixesSelectionNotifyEvent *) xevent;
+
+      if (event->selection != manager->xsettings_selection)
+        return FALSE;
+
+      update_xsettings_owner (manager, x11_display);
+      return TRUE;
+    }
+
+  /* GDK reads the same settings on this connection: leave the event to it */
+  if (xevent->type == PropertyNotify &&
+      manager->xsettings_owner != None &&
+      xevent->xproperty.window == manager->xsettings_owner &&
+      xevent->xproperty.atom == manager->xsettings_settings)
+    update_xsettings_window_scale (manager, x11_display);
+
+  return FALSE;
+}
+
+/**
+ * meta_xwayland_x11_clients_know_scale:
+ * @scale: an Xwayland scale
+ *
+ * Returns: whether X11 clients were told to draw at @scale, or are told
+ * no scale at all
+ */
+gboolean
+meta_xwayland_x11_clients_know_scale (int scale)
+{
+  MetaWaylandCompositor *compositor = meta_wayland_compositor_get_default ();
+  MetaXWaylandManager *manager = &compositor->xwayland_manager;
+
+  return manager->xsettings_window_scale == 0 ||
+         manager->xsettings_window_scale == scale;
+}
+
 static void
 on_x11_display_setup (MetaDisplay *display)
 {
@@ -996,6 +1240,24 @@ on_x11_display_setup (MetaDisplay *display)
   int rr_error_base;
 
   g_signal_handlers_disconnect_by_func (display, on_x11_display_setup, NULL);
+
+  {
+    char *selection_name;
+
+    selection_name = g_strdup_printf ("_XSETTINGS_S%d",
+                                      DefaultScreen (xdisplay));
+    manager->xsettings_selection = XInternAtom (xdisplay, selection_name, False);
+    manager->xsettings_settings = XInternAtom (xdisplay, "_XSETTINGS_SETTINGS", False);
+    g_free (selection_name);
+
+    /* A manager can start, restart or go away at any time */
+    XFixesSelectSelectionInput (xdisplay, x11_display->leader_window,
+                                manager->xsettings_selection,
+                                XFixesSetSelectionOwnerNotifyMask |
+                                XFixesSelectionWindowDestroyNotifyMask |
+                                XFixesSelectionClientCloseNotifyMask);
+    update_xsettings_owner (manager, x11_display);
+  }
 
   manager->has_xrandr = XRRQueryExtension (xdisplay,
                                            &manager->rr_event_base,
@@ -1026,6 +1288,9 @@ on_x11_display_closing (MetaDisplay *display)
     meta_backend_get_monitor_manager (meta_get_backend ());
 
   manager->has_xrandr = FALSE;
+  manager->xsettings_selection = None;
+  manager->xsettings_owner = None;
+  manager->xsettings_window_scale = 0;
   g_signal_handlers_disconnect_by_func (monitor_manager,
                                         on_monitors_changed,
                                         display->x11_display);
