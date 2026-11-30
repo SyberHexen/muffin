@@ -104,6 +104,9 @@ struct _MetaWaylandDmaBufBuffer
   CoglTexture *yuv_planes[2];
   CoglFramebuffer *yuv_framebuffer;
   CoglPipeline *yuv_pipeline;
+  /* The RGB texture holds what was last attached (see
+   * meta_wayland_dma_buf_buffer_ensure_rgb()) */
+  gboolean yuv_converted;
   /* The coefficients (luma weights) and range the client gave
    * (wp_color_representation_v1), if any */
   gboolean has_yuv_conversion;
@@ -286,6 +289,8 @@ static const char yuv_to_rgb_glsl[] =
   "uniform vec2 yuv_scales;\n"    /* luma, chroma */
   "uniform mat3 yuv_to_rgb;\n";
 
+static CoglSnippet *yuv_to_rgb_snippet;
+
 static const char yuv_to_rgb_fragment[] =
   "float luma = texture2D (cogl_sampler0, cogl_tex_coord0_in.st).r;\n"
   "vec2 chroma = texture2D (cogl_sampler1, cogl_tex_coord1_in.st).rg;\n"
@@ -388,7 +393,6 @@ realize_yuv_texture (MetaWaylandBuffer  *buffer,
   uint32_t plane_formats[2];
   CoglTexture2D *rgb_texture;
   CoglOffscreen *offscreen;
-  CoglSnippet *snippet;
   int i;
 
   if (dma_buf->fds[0] < 0 || dma_buf->fds[1] < 0)
@@ -474,11 +478,15 @@ realize_yuv_texture (MetaWaylandBuffer  *buffer,
       cogl_pipeline_set_layer_wrap_mode (dma_buf->yuv_pipeline, i,
                                          COGL_PIPELINE_WRAP_MODE_CLAMP_TO_EDGE);
     }
-  snippet = cogl_snippet_new (COGL_SNIPPET_HOOK_FRAGMENT,
-                              yuv_to_rgb_glsl, NULL);
-  cogl_snippet_set_replace (snippet, yuv_to_rgb_fragment);
-  cogl_pipeline_add_snippet (dma_buf->yuv_pipeline, snippet);
-  cogl_object_unref (snippet);
+  /* One snippet for all of them: Cogl caches programs by snippet, and a
+   * video player's every buffer would compile its own */
+  if (!yuv_to_rgb_snippet)
+    {
+      yuv_to_rgb_snippet = cogl_snippet_new (COGL_SNIPPET_HOOK_FRAGMENT,
+                                             yuv_to_rgb_glsl, NULL);
+      cogl_snippet_set_replace (yuv_to_rgb_snippet, yuv_to_rgb_fragment);
+    }
+  cogl_pipeline_add_snippet (dma_buf->yuv_pipeline, yuv_to_rgb_snippet);
   cogl_pipeline_set_blend (dma_buf->yuv_pipeline, "RGBA = ADD (SRC_COLOR, 0)",
                            NULL);
 
@@ -490,8 +498,7 @@ realize_yuv_texture (MetaWaylandBuffer  *buffer,
 }
 
 /* Converts what the client drew into the YUV buffer's planes to its RGB
- * texture; done whenever the buffer is attached, since the client may have
- * drawn into it again since */
+ * texture (see meta_wayland_dma_buf_buffer_ensure_rgb()) */
 static void
 convert_yuv_texture (MetaWaylandBuffer *buffer)
 {
@@ -519,6 +526,25 @@ convert_yuv_texture (MetaWaylandBuffer *buffer)
                                                  dma_buf->width,
                                                  dma_buf->height,
                                                  coords, 8);
+}
+
+/**
+ * meta_wayland_dma_buf_buffer_ensure_rgb:
+ *
+ * For a YCbCr buffer: converts what was last attached to its RGB texture,
+ * the one composited, unless that was done already. Called when the
+ * surface is about to be painted.
+ */
+void
+meta_wayland_dma_buf_buffer_ensure_rgb (MetaWaylandBuffer *buffer)
+{
+  MetaWaylandDmaBufBuffer *dma_buf = meta_wayland_dma_buf_from_buffer (buffer);
+
+  if (!dma_buf || !dma_buf->yuv_pipeline || dma_buf->yuv_converted)
+    return;
+
+  convert_yuv_texture (buffer);
+  dma_buf->yuv_converted = TRUE;
 }
 
 gboolean
@@ -678,8 +704,10 @@ meta_wayland_dma_buf_buffer_attach (MetaWaylandBuffer  *buffer,
   if (!meta_wayland_dma_buf_realize_texture (buffer, error))
     return FALSE;
 
-  if (buffer->dma_buf.dma_buf->yuv_pipeline)
-    convert_yuv_texture (buffer);
+  /* The client may have drawn into it again since it was last attached:
+   * converted again once shown composited, not before (a buffer scanned
+   * out is converted by the plane) */
+  buffer->dma_buf.dma_buf->yuv_converted = FALSE;
 
   cogl_clear_object (texture);
   *texture = cogl_object_ref (buffer->dma_buf.texture);
