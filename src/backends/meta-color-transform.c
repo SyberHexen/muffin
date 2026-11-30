@@ -346,6 +346,79 @@ apply_ramp_channel (int             size,
   return (ramp[i] + (ramp[i + 1] - ramp[i]) * (p - i)) / 65535.0;
 }
 
+/* BT.709 to BT.2020 (ITU-R BT.2087), and back */
+static const double bt709_to_bt2020_d[3][3] = {
+  { 0.627403896, 0.329283039, 0.043313065 },
+  { 0.069097289, 0.919540395, 0.011362316 },
+  { 0.016391439, 0.088013308, 0.895595253 },
+};
+static const double bt2020_to_bt709_d[3][3] = {
+  {  1.660491002, -0.587641138, -0.072849864 },
+  { -0.124550474,  1.132899897, -0.008349423 },
+  { -0.018150763, -0.100578898,  1.118729661 },
+};
+
+/* Applies the gamma ramp to linear BT.2020 light @l (fractions of 10000
+ * cd/m²) the way views get it: to the SDR encoding of the BT.709 colors,
+ * SDR white at @white */
+static void
+apply_ramp_bt2020 (double          l[3],
+                   double          white,
+                   int             ramp_size,
+                   const uint16_t *ramps[3])
+{
+  double e709[3];
+  int c;
+
+  for (c = 0; c < 3; c++)
+    {
+      double l709 = (bt2020_to_bt709_d[c][0] * l[0] +
+                     bt2020_to_bt709_d[c][1] * l[1] +
+                     bt2020_to_bt709_d[c][2] * l[2]) / white;
+
+      e709[c] = sdr_to_linear_signed (
+        apply_ramp_channel (ramp_size, ramps[c], linear_to_sdr_signed (l709)));
+    }
+
+  for (c = 0; c < 3; c++)
+    l[c] = (bt709_to_bt2020_d[c][0] * e709[0] +
+            bt709_to_bt2020_d[c][1] * e709[1] +
+            bt709_to_bt2020_d[c][2] * e709[2]) * white;
+}
+
+/* The tone mapping of meta_cc_tone_map() (ITU-R BT.2390 EETF on the
+ * largest component, in the PQ domain), on fractions of 10000 cd/m² */
+static void
+tone_map_d (double l[3],
+            double src_peak,
+            double dst_peak)
+{
+  double m = MAX (MAX (l[0], l[1]), l[2]);
+  double src, max_lum, ks, e, t, t2, t3, e2, k;
+  int c;
+
+  if (dst_peak <= 0.0 || src_peak <= dst_peak || m <= 0.0)
+    return;
+
+  src = linear_to_pq_d (src_peak / 10000.0);
+  max_lum = linear_to_pq_d (dst_peak / 10000.0) / src;
+  ks = MAX (1.5 * max_lum - 0.5, 0.0);
+  e = MIN (linear_to_pq_d (m) / src, 1.0);
+  if (e <= ks)
+    return;
+
+  t = (e - ks) / (1.0 - ks);
+  t2 = t * t;
+  t3 = t2 * t;
+  e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks +
+       (t3 - 2.0 * t2 + t) * (1.0 - ks) +
+       (-2.0 * t3 + 3.0 * t2) * max_lum;
+  k = pq_to_linear_d (e2 * src) / m;
+
+  for (c = 0; c < 3; c++)
+    l[c] *= k;
+}
+
 /**
  * meta_color_transform_get_pq_lut3d: (skip)
  * @size: entries per axis
@@ -368,17 +441,37 @@ meta_color_transform_get_pq_lut3d (int             size,
                                    const uint16_t *blue,
                                    float          *lut)
 {
-  /* BT.709 to BT.2020 (ITU-R BT.2087), and back */
-  static const double to_bt2020[3][3] = {
-    { 0.627403896, 0.329283039, 0.043313065 },
-    { 0.069097289, 0.919540395, 0.011362316 },
-    { 0.016391439, 0.088013308, 0.895595253 },
-  };
-  static const double to_bt709[3][3] = {
-    {  1.660491002, -0.587641138, -0.072849864 },
-    { -0.124550474,  1.132899897, -0.008349423 },
-    { -0.018150763, -0.100578898,  1.118729661 },
-  };
+  meta_color_transform_get_hdr10_lut3d (size, sdr_white, 0.0f, 0.0f,
+                                        ramp_size, red, green, blue, lut);
+}
+
+/**
+ * meta_color_transform_get_hdr10_lut3d: (skip)
+ * @size: entries per axis
+ * @sdr_white: the luminance SDR white is shown at, in cd/m²
+ * @src_peak: the content's peak luminance, in cd/m² (see
+ *   meta_color_transform_set_peaks())
+ * @dst_peak: the display's, 0 if unknown (no tone mapping)
+ * @ramp_size: entries of the gamma ramp; 0 for none
+ * @lut: (out caller-allocates): as meta_color_transform_get_pq_lut3d()'s
+ *
+ * A 3D LUT from PQ signals (BT.2020) to PQ signals that does to HDR10
+ * content what compositing it does: tone mapping it from @src_peak to
+ * @dst_peak as the composite snippet does, then the gamma ramp as
+ * meta_color_transform_get_pq_lut3d() applies it. For a display engine
+ * scanning out an HDR10 buffer.
+ */
+void
+meta_color_transform_get_hdr10_lut3d (int             size,
+                                      float           sdr_white,
+                                      float           src_peak,
+                                      float           dst_peak,
+                                      int             ramp_size,
+                                      const uint16_t *red,
+                                      const uint16_t *green,
+                                      const uint16_t *blue,
+                                      float          *lut)
+{
   const uint16_t *ramps[3] = { red, green, blue };
   double white = sdr_white / 10000.0;
   int r, g, b;
@@ -387,38 +480,21 @@ meta_color_transform_get_pq_lut3d (int             size,
     for (g = 0; g < size; g++)
       for (r = 0; r < size; r++)
         {
-          double pq[3] = {
-            (double) r / (size - 1),
-            (double) g / (size - 1),
-            (double) b / (size - 1),
+          double l[3] = {
+            pq_to_linear_d ((double) r / (size - 1)),
+            pq_to_linear_d ((double) g / (size - 1)),
+            pq_to_linear_d ((double) b / (size - 1)),
           };
-          double l2020[3], e709[3];
           float *out = &lut[3 * (r + size * (g + size * b))];
           int c;
 
-          /* To the SDR encoding: 1.0 = SDR white */
-          for (c = 0; c < 3; c++)
-            l2020[c] = pq_to_linear_d (pq[c]) / white;
+          tone_map_d (l, src_peak, dst_peak);
+
+          if (ramp_size >= 2 && red)
+            apply_ramp_bt2020 (l, white, ramp_size, ramps);
 
           for (c = 0; c < 3; c++)
-            {
-              double l709 = to_bt709[c][0] * l2020[0] +
-                            to_bt709[c][1] * l2020[1] +
-                            to_bt709[c][2] * l2020[2];
-
-              e709[c] = sdr_to_linear_signed (
-                apply_ramp_channel (ramp_size, ramps[c],
-                                    linear_to_sdr_signed (l709)));
-            }
-
-          for (c = 0; c < 3; c++)
-            {
-              double l = to_bt2020[c][0] * e709[0] +
-                         to_bt2020[c][1] * e709[1] +
-                         to_bt2020[c][2] * e709[2];
-
-              out[c] = (float) linear_to_pq_d (MAX (l, 0.0) * white);
-            }
+            out[c] = (float) linear_to_pq_d (MAX (l[c], 0.0));
         }
 }
 

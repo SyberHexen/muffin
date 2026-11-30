@@ -487,6 +487,14 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
               };
 
               meta_drm_buffer_set_pq (META_DRM_BUFFER (scanout), scanout_pq);
+              /* Tone mapped by the plane as compositing would */
+              if (scanout_pq)
+                meta_drm_buffer_set_pq_peaks (
+                  META_DRM_BUFFER (scanout),
+                  meta_wayland_color_description_get_content_peak (
+                    surface->color_management.description, surface),
+                  meta_renderer_view_get_hdr_peak_luminance (
+                    META_RENDERER_VIEW (stage_view)));
               meta_drm_buffer_set_scanout_src (META_DRM_BUFFER (scanout),
                                                &scanout_src);
             }

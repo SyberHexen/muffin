@@ -1545,6 +1545,15 @@ meta_onscreen_native_flip_crtc (CoglOnscreen     *onscreen,
           meta_kms_plane_assignment_set_yuv_matrix (
             plane_assignment,
             meta_drm_buffer_get_yuv_matrix (onscreen_native->gbm.next_fb));
+          {
+            float content_peak, display_peak;
+
+            meta_drm_buffer_get_pq_peaks (onscreen_native->gbm.next_fb,
+                                          &content_peak, &display_peak);
+            meta_kms_plane_assignment_set_pq_peaks (plane_assignment,
+                                                    content_peak,
+                                                    display_peak);
+          }
         }
       meta_crtc_kms_page_flip (crtc,
                                &page_flip_feedback,
