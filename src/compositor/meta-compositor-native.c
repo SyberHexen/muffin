@@ -239,6 +239,15 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
           if (!crtc || !META_IS_GPU_KMS (crtc->gpu))
             goto reconcile;
 
+          /* Before the surface becomes a candidate: a candidate gets a scanout
+           * tranche, and one for a secondary GPU's plane can hold only
+           * modifiers the primary GPU can't import (linear, external-only on
+           * NVIDIA). A client allocating from it gets killed for buffers it
+           * was told to use. */
+          reason = "view driven by a secondary GPU";
+          if (!meta_onscreen_native_supports_direct_scanout (onscreen))
+            goto reconcile;
+
           reason = "not a wayland surface";
           if (!META_IS_SURFACE_ACTOR_WAYLAND (surface_actor))
             goto reconcile;
