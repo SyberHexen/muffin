@@ -53,6 +53,8 @@ MetaUIFrame * meta_ui_create_frame (MetaUI *ui,
                                     gint width,
                                     gint height,
                                     gulong *create_serial);
+MetaUIFrame * meta_ui_create_wayland_frame (MetaUI     *ui,
+                                            MetaWindow *meta_window);
 void meta_ui_move_resize_frame (MetaUI *ui,
 				Window frame,
 				int x,

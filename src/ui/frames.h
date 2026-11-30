@@ -84,6 +84,14 @@ struct _MetaUIFrame
   int grab_button;
 
   gboolean is_frozen;
+
+  /* A Wayland window's frame has no X window: Muffin draws it itself, at
+   * its size (theme pixels), when asked to (see
+   * meta_ui_frame_set_redraw_func()) */
+  int wayland_width;
+  int wayland_height;
+  void (* redraw_func) (MetaUIFrame *frame, gpointer data);
+  gpointer redraw_data;
 };
 
 struct _MetaFrames
@@ -98,6 +106,8 @@ struct _MetaFrames
 
   MetaStyleInfo *normal_style;
   GHashTable *style_variants;
+
+  GList *wayland_frames;           /* the frames without an X window */
 
   MetaGrabOp current_grab_op;
   MetaUIFrame *grab_frame;
@@ -122,6 +132,14 @@ MetaUIFrame * meta_frames_manage_window (MetaFrames *frames,
                                          MetaWindow *meta_window,
                                          Window      xwindow,
                                          GdkWindow  *window);
+
+MetaUIFrame * meta_frames_manage_wayland_window (MetaFrames *frames,
+                                                 MetaWindow *meta_window);
+
+void meta_ui_frame_set_redraw_func (MetaUIFrame *frame,
+                                    void       (* redraw_func) (MetaUIFrame *frame,
+                                                                gpointer     data),
+                                    gpointer     data);
 
 void meta_ui_frame_unmanage (MetaUIFrame *frame);
 

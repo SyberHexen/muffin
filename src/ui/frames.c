@@ -161,6 +161,13 @@ prefs_changed_callback (MetaPreference pref,
 static void
 invalidate_whole_window (MetaUIFrame *frame)
 {
+  if (!frame->window)
+    {
+      if (frame->redraw_func)
+        frame->redraw_func (frame, frame->redraw_data);
+      return;
+    }
+
   if (!frame->is_frozen)
     {
       meta_window_x11_freeze_commits (frame->meta_window);
@@ -232,6 +239,19 @@ listify_func (gpointer key, gpointer value, gpointer data)
   *listp = g_slist_prepend (*listp, value);
 }
 
+/* Calls @func on every frame, those of X11 windows and Wayland ones */
+static void
+foreach_frame (MetaFrames *frames,
+               GHFunc      func,
+               gpointer    data)
+{
+  GList *l;
+
+  g_hash_table_foreach (frames->frames, func, data);
+  for (l = frames->wayland_frames; l; l = l->next)
+    func (NULL, l->data, data);
+}
+
 static void
 meta_frames_destroy (GtkWidget *object)
 {
@@ -242,7 +262,7 @@ meta_frames_destroy (GtkWidget *object)
   frames = META_FRAMES (object);
 
   winlist = NULL;
-  g_hash_table_foreach (frames->frames, listify_func, &winlist);
+  foreach_frame (frames, listify_func, &winlist);
 
   /* Unmanage all frames */
   for (tmp = winlist; tmp != NULL; tmp = tmp->next)
@@ -293,8 +313,15 @@ queue_recalc_func (gpointer key,
   MetaFrames *frames = user_data;
 
   invalidate_whole_window (frame);
-  meta_x11_wm_queue_frame_resize (frames->x11_display,
-                                  frame->xwindow);
+  if (frame->xwindow != None)
+    {
+      meta_x11_wm_queue_frame_resize (frames->x11_display, frame->xwindow);
+    }
+  else
+    {
+      meta_window_frame_size_changed (frame->meta_window);
+      meta_window_queue (frame->meta_window, META_QUEUE_MOVE_RESIZE);
+    }
 
   g_clear_object (&frame->text_layout);
 }
@@ -309,8 +336,7 @@ meta_frames_font_changed (MetaFrames *frames)
     }
 
   /* Queue a draw/resize on all frames */
-  g_hash_table_foreach (frames->frames,
-                        queue_recalc_func, frames);
+  foreach_frame (frames, queue_recalc_func, frames);
 
 }
 
@@ -324,8 +350,7 @@ queue_draw_func (gpointer key, gpointer value, gpointer data)
 static void
 meta_frames_button_layout_changed (MetaFrames *frames)
 {
-  g_hash_table_foreach (frames->frames,
-                        queue_draw_func, frames);
+  foreach_frame (frames, queue_draw_func, frames);
 }
 
 static void
@@ -346,7 +371,7 @@ meta_frames_style_updated  (GtkWidget *widget)
 
   update_style_contexts (frames);
 
-  g_hash_table_foreach (frames->frames, reattach_style_func, NULL);
+  foreach_frame (frames, reattach_style_func, NULL);
 
   meta_display_queue_retheme_all_windows (meta_get_display ());
 
@@ -413,6 +438,36 @@ meta_ui_frame_ensure_layout (MetaUIFrame    *frame,
     }
 }
 
+/* The size of the window's client, in the theme's pixels as the frame is
+ * drawn in: protocol pixels for an X11 window, the stage size at the
+ * theme's scale for a Wayland one */
+static void
+get_client_size (MetaUIFrame *frame,
+                 int         *width,
+                 int         *height)
+{
+  MetaRectangle client_rect;
+
+  if (frame->xwindow != None)
+    {
+      client_rect =
+        meta_window_x11_get_client_rect (META_WINDOW_X11 (frame->meta_window));
+      meta_window_stage_to_protocol_size (frame->meta_window,
+                                          client_rect.width, client_rect.height,
+                                          width, height);
+    }
+  else
+    {
+      int scale = meta_theme_get_window_scaling_factor ();
+
+      meta_window_frame_rect_to_client_rect (frame->meta_window,
+                                             &frame->meta_window->rect,
+                                             &client_rect);
+      *width = client_rect.width * scale;
+      *height = client_rect.height * scale;
+    }
+}
+
 static void
 meta_ui_frame_calc_geometry (MetaUIFrame       *frame,
                              MetaFrameGeometry *fgeom)
@@ -420,7 +475,6 @@ meta_ui_frame_calc_geometry (MetaUIFrame       *frame,
   MetaFrameFlags flags;
   MetaFrameType type;
   MetaButtonLayout button_layout;
-  MetaWindowX11 *window_x11 = META_WINDOW_X11 (frame->meta_window);
   MetaRectangle client_rect;
 
   flags = meta_frame_get_flags (frame->meta_window->frame);
@@ -430,10 +484,7 @@ meta_ui_frame_calc_geometry (MetaUIFrame       *frame,
 
   meta_prefs_get_button_layout (&button_layout);
 
-  client_rect = meta_window_x11_get_client_rect (window_x11);
-  meta_window_stage_to_protocol_size (frame->meta_window,
-                                      client_rect.width, client_rect.height,
-                                      &client_rect.width, &client_rect.height);
+  get_client_size (frame, &client_rect.width, &client_rect.height);
 
   meta_theme_calc_geometry (meta_theme_get_default (),
                             frame->style_info,
@@ -549,10 +600,55 @@ meta_frames_manage_window (MetaFrames *frames,
   return frame;
 }
 
+/**
+ * meta_frames_manage_wayland_window:
+ *
+ * A frame for a Wayland window Muffin decorates: no X window, drawn when
+ * asked to (see meta_ui_frame_set_redraw_func()).
+ */
+MetaUIFrame *
+meta_frames_manage_wayland_window (MetaFrames *frames,
+                                   MetaWindow *meta_window)
+{
+  MetaUIFrame *frame = g_new0 (MetaUIFrame, 1);
+
+  frame->frames = frames;
+  frame->window = NULL;
+  frame->xwindow = None;
+  frame->meta_window = meta_window;
+  frame->text_height = -1;
+  frame->prelit_control = META_FRAME_CONTROL_NONE;
+  frame->button_state = META_BUTTON_STATE_NORMAL;
+
+  frames->wayland_frames = g_list_prepend (frames->wayland_frames, frame);
+
+  return frame;
+}
+
+void
+meta_ui_frame_set_redraw_func (MetaUIFrame *frame,
+                               void       (* redraw_func) (MetaUIFrame *frame,
+                                                           gpointer     data),
+                               gpointer     data)
+{
+  frame->redraw_func = redraw_func;
+  frame->redraw_data = data;
+}
+
 void
 meta_ui_frame_unmanage (MetaUIFrame *frame)
 {
   MetaFrames *frames = frame->frames;
+
+  if (!frame->window)
+    {
+      frames->wayland_frames = g_list_remove (frames->wayland_frames, frame);
+      g_clear_pointer (&frame->style_info, meta_style_info_unref);
+      g_clear_object (&frame->text_layout);
+      g_free (frame->title);
+      g_free (frame);
+      return;
+    }
 
   /* restore the cursor */
   meta_x11_wm_set_screen_cursor (frames->x11_display,
@@ -724,6 +820,17 @@ meta_ui_frame_move_resize (MetaUIFrame *frame,
 {
   int old_width, old_height;
 
+  if (!frame->window)
+    {
+      old_width = frame->wayland_width;
+      old_height = frame->wayland_height;
+      frame->wayland_width = width;
+      frame->wayland_height = height;
+      if (old_width != width || old_height != height)
+        invalidate_whole_window (frame);
+      return;
+    }
+
   old_width = gdk_window_get_width (frame->window);
   old_height = gdk_window_get_height (frame->window);
 
@@ -768,6 +875,12 @@ redraw_control (MetaUIFrame *frame,
   meta_ui_frame_calc_geometry (frame, &fgeom);
 
   rect = control_rect (control, &fgeom);
+
+  if (!frame->window)
+    {
+      invalidate_whole_window (frame);
+      return;
+    }
 
   gdk_window_invalidate_rect (frame->window, rect, FALSE);
 }
@@ -1675,7 +1788,6 @@ meta_ui_frame_paint (MetaUIFrame  *frame,
   int i;
   int button_type = -1;
   MetaButtonLayout button_layout;
-  MetaWindowX11 *window_x11 = META_WINDOW_X11 (frame->meta_window);
   MetaRectangle client_rect;
 
   for (i = 0; i < META_BUTTON_TYPE_LAST; i++)
@@ -1714,10 +1826,7 @@ meta_ui_frame_paint (MetaUIFrame  *frame,
 
   meta_prefs_get_button_layout (&button_layout);
 
-  client_rect = meta_window_x11_get_client_rect (window_x11);
-  meta_window_stage_to_protocol_size (frame->meta_window,
-                                      client_rect.width, client_rect.height,
-                                      &client_rect.width, &client_rect.height);
+  get_client_size (frame, &client_rect.width, &client_rect.height);
 
   meta_theme_draw_frame (meta_theme_get_default (),
                          frame->style_info,

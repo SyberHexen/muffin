@@ -161,6 +161,15 @@ meta_ui_create_frame (MetaUI *ui,
   return meta_frames_manage_window (ui->frames, meta_window, GDK_WINDOW_XID (window), window);
 }
 
+/* A frame for a Wayland window, without an X window: drawn by Muffin (see
+ * meta_ui_frame_set_redraw_func()) */
+MetaUIFrame *
+meta_ui_create_wayland_frame (MetaUI     *ui,
+                              MetaWindow *meta_window)
+{
+  return meta_frames_manage_wayland_window (ui->frames, meta_window);
+}
+
 void
 meta_ui_map_frame   (MetaUI *ui,
                      Window  xwindow)

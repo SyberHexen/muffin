@@ -294,6 +294,12 @@ xdg_toplevel_set_app_id (struct wl_client   *client,
     app_id = "";
 
   meta_window_set_wm_class (window, app_id, app_id);
+
+  /* Until clients can ask for it (xdg-decoration), for testing: a frame
+   * drawn by Muffin for windows of one app id */
+  if (g_strcmp0 (g_getenv ("MUFFIN_DEBUG_WAYLAND_SSD_APP_ID"), app_id) == 0 &&
+      *app_id)
+    meta_window_wayland_set_server_decorated (window, TRUE);
 }
 
 static void
