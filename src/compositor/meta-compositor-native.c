@@ -202,6 +202,15 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
           if (!window)
             goto reconcile;
 
+          /* Fullscreen windows only, as on X11 (and as the setting says): a
+           * maximized window covers its monitor too once the panels hide
+           * themselves, but Cinnamon draws its panels, menus and tooltips
+           * over it. Scanned out, those would take input without being
+           * shown. Cinnamon keeps its chrome off fullscreen windows. */
+          reason = "window not fullscreen";
+          if (!meta_window_is_fullscreen (window))
+            goto reconcile;
+
           reason = "window does not cover view";
           if (!meta_rectangle_equal (&window->buffer_rect, &view_layout))
             {
