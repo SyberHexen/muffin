@@ -34,6 +34,7 @@
 #include "compositor/meta-shaped-texture-private.h"
 #include "compositor/region-utils.h"
 #include "wayland/meta-wayland-buffer.h"
+#include "wayland/meta-wayland-dma-buf.h"
 #include "wayland/meta-wayland-private.h"
 #include "wayland/meta-window-wayland.h"
 
@@ -106,11 +107,31 @@ meta_surface_actor_wayland_dispose (GObject *object)
   G_OBJECT_CLASS (meta_surface_actor_wayland_parent_class)->dispose (object);
 }
 
+/* A YCbCr buffer is converted for compositing only when painted: scanned
+ * out, the plane converts it (see meta_wayland_dma_buf_buffer_ensure_rgb()) */
+static void
+meta_surface_actor_wayland_paint (ClutterActor        *actor,
+                                  ClutterPaintContext *paint_context)
+{
+  MetaSurfaceActorWayland *self = META_SURFACE_ACTOR_WAYLAND (actor);
+  MetaWaylandBuffer *buffer =
+    self->surface ? meta_wayland_surface_get_buffer (self->surface) : NULL;
+
+  if (buffer && buffer->type == META_WAYLAND_BUFFER_TYPE_DMA_BUF)
+    meta_wayland_dma_buf_buffer_ensure_rgb (buffer);
+
+  CLUTTER_ACTOR_CLASS (meta_surface_actor_wayland_parent_class)->paint (actor,
+                                                                        paint_context);
+}
+
 static void
 meta_surface_actor_wayland_class_init (MetaSurfaceActorWaylandClass *klass)
 {
   MetaSurfaceActorClass *surface_actor_class = META_SURFACE_ACTOR_CLASS (klass);
+  ClutterActorClass *actor_class = CLUTTER_ACTOR_CLASS (klass);
   GObjectClass *object_class = G_OBJECT_CLASS (klass);
+
+  actor_class->paint = meta_surface_actor_wayland_paint;
 
   surface_actor_class->process_damage = meta_surface_actor_wayland_process_damage;
   surface_actor_class->pre_paint = meta_surface_actor_wayland_pre_paint;

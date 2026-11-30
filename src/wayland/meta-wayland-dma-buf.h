@@ -57,6 +57,8 @@ meta_wayland_dma_buf_from_buffer (MetaWaylandBuffer *buffer);
 
 gboolean meta_wayland_dma_buf_buffer_is_yuv (MetaWaylandBuffer *buffer);
 
+void meta_wayland_dma_buf_buffer_ensure_rgb (MetaWaylandBuffer *buffer);
+
 void meta_wayland_dma_buf_buffer_set_yuv_conversion (MetaWaylandBuffer *buffer,
                                                      gboolean           has_conversion,
                                                      float              kr,
