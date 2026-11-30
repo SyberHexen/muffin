@@ -89,6 +89,7 @@
 #include "compositor/meta-compositor-server.h"
 #include "wayland/meta-xwayland.h"
 #include "wayland/meta-xwayland-private.h"
+#include "wayland/meta-wayland-decoration.h"
 #include "wayland/meta-wayland-tablet-seat.h"
 #include "wayland/meta-wayland-tablet-pad.h"
 #include "wayland/meta-wayland-color-management.h"
@@ -713,6 +714,10 @@ meta_display_init_x11_display (MetaDisplay  *display,
   if (!display->display_opening)
     {
       g_signal_emit (display, display_signals[X11_DISPLAY_OPENED], 0);
+#ifdef HAVE_WAYLAND
+      if (meta_is_wayland_compositor ())
+        meta_wayland_decoration_x11_frames_changed (TRUE);
+#endif
       meta_display_manage_all_xwindows (display);
       meta_compositor_redirect_x11_windows (display->compositor);
     }
@@ -828,6 +833,11 @@ meta_display_shutdown_x11 (MetaDisplay *display)
     return;
 
   g_signal_emit (display, display_signals[X11_DISPLAY_CLOSING], 0);
+#ifdef HAVE_WAYLAND
+  /* The frames of Wayland windows come down before the frame UI does */
+  if (meta_is_wayland_compositor ())
+    meta_wayland_decoration_x11_frames_changed (FALSE);
+#endif
   g_object_run_dispose (G_OBJECT (display->x11_display));
   g_clear_object (&display->x11_display);
 }
@@ -970,6 +980,10 @@ meta_display_open (void)
   if (display->x11_display)
     {
       g_signal_emit (display, display_signals[X11_DISPLAY_OPENED], 0);
+#ifdef HAVE_WAYLAND
+      if (meta_is_wayland_compositor ())
+        meta_wayland_decoration_x11_frames_changed (TRUE);
+#endif
       meta_x11_display_restore_active_workspace (display->x11_display);
       meta_x11_display_create_guard_window (display->x11_display);
     }

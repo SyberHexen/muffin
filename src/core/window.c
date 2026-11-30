@@ -6367,7 +6367,7 @@ meta_window_recalc_features (MetaWindow *window)
   if (window->client_type == META_WINDOW_CLIENT_TYPE_X11)
     window->decorated = window->mwm_decorated;
   else
-    window->decorated = FALSE;
+    window->decorated = window->wayland_server_decorated;
   window->border_only = window->mwm_border_only;
   window->has_close_func = window->mwm_has_close_func;
   window->has_minimize_func = window->mwm_has_minimize_func;
