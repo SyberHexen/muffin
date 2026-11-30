@@ -149,6 +149,12 @@ meta_fixed_16_from_int (int16_t d)
   return d * 65536;
 }
 
+static inline MetaFixed16
+meta_fixed_16_from_double (double d)
+{
+  return (MetaFixed16) (d * 65536.0);
+}
+
 static inline int16_t
 meta_fixed_16_to_int (MetaFixed16 fixed)
 {

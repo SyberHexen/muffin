@@ -20,6 +20,8 @@
 
 #include "config.h"
 
+#include <math.h>
+
 #include "compositor/meta-compositor-native.h"
 
 #include "backends/meta-backend-private.h"
@@ -31,6 +33,7 @@
 #include "backends/native/meta-drm-buffer.h"
 #include "backends/native/meta-kms-crtc.h"
 #include "backends/native/meta-kms-device.h"
+#include "backends/native/meta-kms-update.h"
 #include "backends/native/meta-renderer-native.h"
 #include "compositor/meta-surface-actor-wayland.h"
 #include "meta/prefs.h"
@@ -170,6 +173,7 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
           MetaCrtc *crtc = NULL;
           gboolean pq_in_hardware = FALSE;
           gboolean scanout_pq = FALSE;
+          graphene_rect_t src_rect;
           MetaRectangle view_layout;
           MetaWindowActor *window_actor = NULL;
           MetaWindow *window;
@@ -325,21 +329,49 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
                meta_wayland_color_description_needs_conversion (surface->color_management.description)))
             goto reconcile;
 
-          if (!meta_wayland_surface_can_scanout_untransformed (surface,
-                                                               crtc->config->mode->width,
-                                                               crtc->config->mode->height))
-            {
-                int buffer_width, buffer_height;
+          /* The plane shows the part of the buffer the surface shows (its
+           * viewport's crop, or all of it), scaled to the whole CRTC: the
+           * surface has to cover the view. A video player's subsurface
+           * over a black background (see the window actor's scanout
+           * candidate) may not: one letterboxed is composited. */
+          reason = "buffer transformed or cropped outside it";
+          if (!meta_wayland_surface_get_scanout_src_rect (surface, &src_rect))
+            goto reconcile;
 
-                meta_wayland_surface_get_buffer_size (surface,
-                                                      &buffer_width,
-                                                      &buffer_height);
+          reason = "surface does not cover view";
+          {
+            float x, y, width, height;
+
+            clutter_actor_get_transformed_position (CLUTTER_ACTOR (surface_actor),
+                                                    &x, &y);
+            clutter_actor_get_transformed_size (CLUTTER_ACTOR (surface_actor),
+                                                &width, &height);
+            if (fabsf (x - view_layout.x) > 0.5f ||
+                fabsf (y - view_layout.y) > 0.5f ||
+                fabsf (width - view_layout.width) > 0.5f ||
+                fabsf (height - view_layout.height) > 0.5f)
+              {
                 g_snprintf (detail, sizeof (detail),
-                            " (buffer %dx%d vs mode %dx%d)",
-                            buffer_width, buffer_height,
-                            crtc->config->mode->width,
-                            crtc->config->mode->height);
+                            " (surface %.0f,%.0f %.0fx%.0f)",
+                            x, y, width, height);
                 goto reconcile;
+              }
+          }
+
+          /* A legacy page flip keeps the plane's source rectangle */
+          reason = "buffer not shown 1:1, with legacy KMS";
+          if ((src_rect.origin.x != 0.0f || src_rect.origin.y != 0.0f ||
+               src_rect.size.width != crtc->config->mode->width ||
+               src_rect.size.height != crtc->config->mode->height) &&
+              !meta_kms_device_uses_atomic_mode_setting (
+                meta_kms_crtc_get_device (meta_crtc_kms_get_kms_crtc (crtc))))
+            {
+              g_snprintf (detail, sizeof (detail),
+                          " (buffer part %.0fx%.0f vs mode %dx%d)",
+                          src_rect.size.width, src_rect.size.height,
+                          crtc->config->mode->width,
+                          crtc->config->mode->height);
+              goto reconcile;
             }
 
           /* Mirrored monitors hand several views the same layout and the same
@@ -396,7 +428,18 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
 
           reason = NULL;
           if (META_IS_DRM_BUFFER (scanout))
-            meta_drm_buffer_set_pq (META_DRM_BUFFER (scanout), scanout_pq);
+            {
+              MetaFixed16Rectangle scanout_src = {
+                .x = meta_fixed_16_from_double (src_rect.origin.x),
+                .y = meta_fixed_16_from_double (src_rect.origin.y),
+                .width = meta_fixed_16_from_double (src_rect.size.width),
+                .height = meta_fixed_16_from_double (src_rect.size.height),
+              };
+
+              meta_drm_buffer_set_pq (META_DRM_BUFFER (scanout), scanout_pq);
+              meta_drm_buffer_set_scanout_src (META_DRM_BUFFER (scanout),
+                                               &scanout_src);
+            }
           clutter_stage_view_assign_next_scanout (stage_view, scanout);
 
           /* A fullscreen surface scanned out directly may have its frames

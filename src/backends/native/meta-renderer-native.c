@@ -1521,8 +1521,18 @@ meta_onscreen_native_flip_crtc (CoglOnscreen     *onscreen,
           fb_id = meta_drm_buffer_get_fb_id (secondary_gpu_state->gbm.next_fb);
         }
 
-      plane_assignment = meta_crtc_kms_assign_primary_plane (crtc, fb_id,
-                                                             kms_update);
+      {
+        MetaFixed16Rectangle scanout_src;
+        gboolean scaled =
+          onscreen_native->next_fb_is_scanout && gpu_kms == render_gpu &&
+          meta_drm_buffer_get_scanout_src (onscreen_native->gbm.next_fb,
+                                           &scanout_src);
+
+        plane_assignment =
+          meta_crtc_kms_assign_primary_plane_scaled (crtc, fb_id,
+                                                     scaled ? &scanout_src : NULL,
+                                                     kms_update);
+      }
       /* A client buffer scanned out goes through the plane's color
        * pipeline as the view would, or past it if it already is the
        * output's PQ signal */
@@ -2671,11 +2681,15 @@ meta_onscreen_native_is_buffer_scanout_compatible (CoglOnscreen *onscreen,
 
   gbm_bo = meta_drm_buffer_gbm_get_bo (META_DRM_BUFFER_GBM (fb));
 
-  /* The buffer must exactly match the onscreen fb — an oversized one scans out
-   * cropped to its top-left corner. A legacy page flip may also never change
-   * the framebuffer format. */
-  if ((int) gbm_bo_get_width (gbm_bo) != width ||
-      (int) gbm_bo_get_height (gbm_bo) != height)
+  /* With legacy page flips the buffer must exactly match the onscreen fb —
+   * an oversized one scans out cropped to its top-left corner; atomic
+   * commits give the plane the part to show, scaled (see
+   * meta_crtc_kms_assign_primary_plane_scaled()). A legacy page flip may
+   * also never change the framebuffer format. */
+  if (((int) gbm_bo_get_width (gbm_bo) != width ||
+       (int) gbm_bo_get_height (gbm_bo) != height) &&
+      !meta_kms_device_uses_atomic_mode_setting (
+        meta_kms_crtc_get_device (meta_crtc_kms_get_kms_crtc (onscreen_native->crtc))))
     {
       LOG_SCANOUT_REJECT (onscreen_native,
                           "crtc %ld: buffer %dx%d != onscreen %ux%u\n",
