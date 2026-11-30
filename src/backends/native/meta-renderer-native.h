@@ -70,6 +70,8 @@ gboolean meta_onscreen_native_is_buffer_scanout_compatible (CoglOnscreen *onscre
 
 MetaCrtc * meta_onscreen_native_get_crtc (CoglOnscreen *onscreen);
 
+gboolean meta_onscreen_native_supports_direct_scanout (CoglOnscreen *onscreen);
+
 uint32_t meta_renderer_native_get_onscreen_drm_format (void);
 
 #endif /* META_RENDERER_NATIVE_H */
