@@ -29,6 +29,7 @@
 typedef struct _MetaDrmBufferPrivate
 {
   gboolean pq;
+  MetaKmsYuvMatrix yuv_matrix;
 } MetaDrmBufferPrivate;
 
 G_DEFINE_ABSTRACT_TYPE_WITH_PRIVATE (MetaDrmBuffer, meta_drm_buffer,
@@ -56,6 +57,29 @@ meta_drm_buffer_is_pq (MetaDrmBuffer *buffer)
   MetaDrmBufferPrivate *priv = meta_drm_buffer_get_instance_private (buffer);
 
   return priv->pq;
+}
+
+/**
+ * meta_drm_buffer_set_yuv_matrix:
+ *
+ * Says the buffer is YCbCr, to be converted to R'G'B' with @matrix (the
+ * client's coefficients and range) when scanned out.
+ */
+void
+meta_drm_buffer_set_yuv_matrix (MetaDrmBuffer    *buffer,
+                                MetaKmsYuvMatrix  matrix)
+{
+  MetaDrmBufferPrivate *priv = meta_drm_buffer_get_instance_private (buffer);
+
+  priv->yuv_matrix = matrix;
+}
+
+MetaKmsYuvMatrix
+meta_drm_buffer_get_yuv_matrix (MetaDrmBuffer *buffer)
+{
+  MetaDrmBufferPrivate *priv = meta_drm_buffer_get_instance_private (buffer);
+
+  return priv->yuv_matrix;
 }
 
 uint32_t

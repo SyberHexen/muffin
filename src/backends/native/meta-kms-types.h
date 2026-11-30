@@ -68,4 +68,18 @@ typedef enum _MetaKmsResourceChanges
 
 typedef enum _MetaKmsPlaneType MetaKmsPlaneType;
 
+/* A conversion from Y'CbCr to R'G'B': the coefficients and the range of
+ * a YCbCr buffer (see meta_kms_plane_supports_yuv_matrix()) */
+typedef enum _MetaKmsYuvMatrix
+{
+  META_KMS_YUV_MATRIX_NONE = 0,   /* an RGB buffer */
+  META_KMS_YUV_MATRIX_BT601_FULL,
+  META_KMS_YUV_MATRIX_BT601_LIMITED,
+  META_KMS_YUV_MATRIX_BT709_FULL,
+  META_KMS_YUV_MATRIX_BT709_LIMITED,
+  META_KMS_YUV_MATRIX_BT2020_FULL,
+  META_KMS_YUV_MATRIX_BT2020_LIMITED,
+  META_KMS_N_YUV_MATRICES
+} MetaKmsYuvMatrix;
+
 #endif /* META_KMS_IMPL_TYPES_H */

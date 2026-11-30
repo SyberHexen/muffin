@@ -59,6 +59,7 @@ typedef struct _MetaKmsPlaneAssignment
   } cursor_hotspot;
 
   MetaKmsPlaneColor color;
+  MetaKmsYuvMatrix yuv_matrix;
 
   /* Cursor planes pass a GEM handle as fb_id; a framebuffer made from it
    * (for atomic commits) needs the buffer's layout. 0 if unknown. */

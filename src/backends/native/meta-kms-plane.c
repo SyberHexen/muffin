@@ -502,6 +502,8 @@ colorop_role_name (MetaKmsColoropRole role)
     {
     case META_KMS_COLOROP_ROLE_BYPASS:
       return "bypass";
+    case META_KMS_COLOROP_ROLE_YUV:
+      return "YCbCr";
     case META_KMS_COLOROP_ROLE_DECODE:
       return "decode";
     case META_KMS_COLOROP_ROLE_SCALE:
@@ -524,6 +526,16 @@ colorop_role_name (MetaKmsColoropRole role)
  * colorop's id, 0 at the end of the chain, or -1 if the pipeline can't be
  * used.
  */
+/* The FIXED_MATRIX_TYPE names (drm_colorop.c) of the YCbCr conversions */
+static const char * const yuv_matrix_type_names[META_KMS_N_YUV_MATRICES] = {
+  [META_KMS_YUV_MATRIX_BT601_FULL] = "YCbCr 601 Full to RGB",
+  [META_KMS_YUV_MATRIX_BT601_LIMITED] = "YCbCr 601 Limited to RGB",
+  [META_KMS_YUV_MATRIX_BT709_FULL] = "YCbCr 709 Full to RGB",
+  [META_KMS_YUV_MATRIX_BT709_LIMITED] = "YCbCr 709 Limited to RGB",
+  [META_KMS_YUV_MATRIX_BT2020_FULL] = "YCbCr 2020 NC Full to RGB",
+  [META_KMS_YUV_MATRIX_BT2020_LIMITED] = "YCbCr 2020 NC Limited to RGB",
+};
+
 static int64_t
 parse_bt2100_colorop (MetaKmsImplDevice  *impl_device,
                       uint32_t            colorop_id,
@@ -543,6 +555,8 @@ parse_bt2100_colorop (MetaKmsImplDevice  *impl_device,
     return -1;
 
   *op = (MetaKmsColorop) { .id = colorop_id };
+  for (i = 0; i < META_KMS_N_YUV_MATRICES; i++)
+    op->yuv_matrix_types[i] = -1;
 
   for (i = 0; i < props->count_props; i++)
     {
@@ -582,6 +596,15 @@ parse_bt2100_colorop (MetaKmsImplDevice  *impl_device,
         op->data_prop_id = prop->prop_id;
       else if (strcmp (prop->name, "SIZE") == 0)
         op->lut3d_size = (uint32_t) props->prop_values[i];
+      else if (strcmp (prop->name, "FIXED_MATRIX_TYPE") == 0)
+        {
+          int j;
+
+          op->fixed_matrix_type_prop_id = prop->prop_id;
+          for (j = META_KMS_YUV_MATRIX_NONE + 1; j < META_KMS_N_YUV_MATRICES; j++)
+            op->yuv_matrix_types[j] = find_enum_value (prop,
+                                                       yuv_matrix_type_names[j]);
+        }
 
       drmModeFreeProperty (prop);
     }
@@ -593,7 +616,13 @@ parse_bt2100_colorop (MetaKmsImplDevice  *impl_device,
   switch (*next_role)
     {
     case META_KMS_COLOROP_ROLE_DECODE:
-      if (g_str_equal (type, "1D Curve") && decode_curve >= 0)
+      /* Ahead of the decode (Y'CbCr is converted before it), for YCbCr
+       * buffers scanned out */
+      if (g_str_equal (type, "Fixed Matrix") && op->fixed_matrix_type_prop_id)
+        {
+          op->role = META_KMS_COLOROP_ROLE_YUV;
+        }
+      else if (g_str_equal (type, "1D Curve") && decode_curve >= 0)
         {
           op->role = META_KMS_COLOROP_ROLE_DECODE;
           op->curve_1d_type = decode_curve;
@@ -638,6 +667,10 @@ parse_bt2100_colorop (MetaKmsImplDevice  *impl_device,
   if (op->role != META_KMS_COLOROP_ROLE_LUT3D)
     op->lut3d_size = 0;
 
+  /* Converting YCbCr is a choice per buffer: left out for the others */
+  if (op->role == META_KMS_COLOROP_ROLE_YUV && !op->bypass_prop_id)
+    op->role = META_KMS_COLOROP_ROLE_BYPASS;
+
   if (op->role == META_KMS_COLOROP_ROLE_BYPASS && !op->bypass_prop_id)
     return -1;
 
@@ -653,17 +686,28 @@ parse_bt2100_pipeline (MetaKmsImplDevice *impl_device,
   int64_t colorop_id = first_colorop_id;
 
   pipeline = g_new0 (MetaKmsBt2100Pipeline, 1);
+  pipeline->yuv_op = -1;
 
   while (colorop_id > 0)
     {
+      MetaKmsColorop *op = &pipeline->ops[pipeline->n_ops];
+
       if (pipeline->n_ops == META_KMS_MAX_COLOROPS)
         return NULL;
 
       colorop_id = parse_bt2100_colorop (impl_device, (uint32_t) colorop_id,
-                                         &pipeline->ops[pipeline->n_ops],
-                                         &next_role);
+                                         op, &next_role);
       if (colorop_id < 0)
         return NULL;
+
+      /* One conversion: a second is left out */
+      if (op->role == META_KMS_COLOROP_ROLE_YUV)
+        {
+          if (pipeline->yuv_op < 0)
+            pipeline->yuv_op = pipeline->n_ops;
+          else
+            op->role = META_KMS_COLOROP_ROLE_BYPASS;
+        }
 
       pipeline->n_ops++;
     }
@@ -727,6 +771,42 @@ const MetaKmsBt2100Pipeline *
 meta_kms_plane_get_bt2100_pipeline (MetaKmsPlane *plane)
 {
   return plane->bt2100_pipeline;
+}
+
+/**
+ * meta_kms_plane_supports_yuv_matrix:
+ *
+ * Whether the plane's color pipeline can convert a YCbCr buffer to R'G'B'
+ * with @matrix, so that the buffer can be scanned out (kernels with the
+ * "Fixed Matrix" colorop; before them, a plane with a color pipeline
+ * converts YCbCr with no matrix of the client's choosing).
+ */
+gboolean
+meta_kms_plane_supports_yuv_matrix (MetaKmsPlane     *plane,
+                                    MetaKmsYuvMatrix  matrix)
+{
+  const MetaKmsBt2100Pipeline *pipeline = plane->bt2100_pipeline;
+
+  if (matrix <= META_KMS_YUV_MATRIX_NONE || matrix >= META_KMS_N_YUV_MATRICES)
+    return FALSE;
+
+  return pipeline && pipeline->yuv_op >= 0 &&
+         pipeline->ops[pipeline->yuv_op].yuv_matrix_types[matrix] >= 0;
+}
+
+/* Whether the plane converts YCbCr buffers with any matrix */
+gboolean
+meta_kms_plane_supports_yuv (MetaKmsPlane *plane)
+{
+  int i;
+
+  for (i = META_KMS_YUV_MATRIX_NONE + 1; i < META_KMS_N_YUV_MATRICES; i++)
+    {
+      if (meta_kms_plane_supports_yuv_matrix (plane, i))
+        return TRUE;
+    }
+
+  return FALSE;
 }
 
 MetaKmsPlane *

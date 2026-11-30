@@ -39,6 +39,8 @@ enum _MetaKmsPlaneType
 typedef enum _MetaKmsColoropRole
 {
   META_KMS_COLOROP_ROLE_BYPASS,   /* left out */
+  META_KMS_COLOROP_ROLE_YUV,      /* Y'CbCr to R'G'B' (a fixed matrix) for a
+                                   * YCbCr client buffer; left out otherwise */
   META_KMS_COLOROP_ROLE_DECODE,   /* SDR encoding to linear */
   META_KMS_COLOROP_ROLE_SCALE,    /* 1.0 = SDR white to 1.0 = 80 nits */
   META_KMS_COLOROP_ROLE_MATRIX,   /* BT.709 to BT.2020 primaries */
@@ -58,6 +60,9 @@ typedef struct _MetaKmsColorop
   uint32_t multiplier_prop_id;
   uint32_t data_prop_id;
   uint32_t lut3d_size;            /* entries per axis of a LUT3D */
+  uint32_t fixed_matrix_type_prop_id;
+  /* The FIXED_MATRIX_TYPE value of each matrix a YUV operation has, or -1 */
+  int64_t yuv_matrix_types[META_KMS_N_YUV_MATRICES];
 } MetaKmsColorop;
 
 #define META_KMS_MAX_COLOROPS 16
@@ -75,6 +80,7 @@ typedef struct _MetaKmsBt2100Pipeline
   uint64_t color_pipeline;        /* the COLOR_PIPELINE value selecting it */
   int n_ops;
   MetaKmsColorop ops[META_KMS_MAX_COLOROPS];
+  int yuv_op;                     /* the YUV operation's index, or -1 */
 } MetaKmsBt2100Pipeline;
 
 #define META_TYPE_KMS_PLANE meta_kms_plane_get_type ()
@@ -110,6 +116,11 @@ gboolean meta_kms_plane_get_optimal_cursor_size (MetaKmsPlane *plane,
                                                  int          *out_height);
 
 const MetaKmsBt2100Pipeline * meta_kms_plane_get_bt2100_pipeline (MetaKmsPlane *plane);
+
+gboolean meta_kms_plane_supports_yuv_matrix (MetaKmsPlane     *plane,
+                                             MetaKmsYuvMatrix  matrix);
+
+gboolean meta_kms_plane_supports_yuv (MetaKmsPlane *plane);
 
 void meta_kms_plane_update_set_rotation (MetaKmsPlane           *plane,
                                          MetaKmsPlaneAssignment *plane_assignment,
