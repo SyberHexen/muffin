@@ -113,6 +113,8 @@ void meta_kms_crtc_set_bt2100_in_plane (MetaKmsCrtc  *crtc,
 
 gboolean meta_kms_crtc_wants_bt2100_in_plane (MetaKmsCrtc *crtc);
 
+gboolean meta_kms_crtc_can_take_plane_pipeline (MetaKmsCrtc *crtc);
+
 gboolean meta_kms_crtc_keeps_leftover_bt2100_in_plane (MetaKmsCrtc *crtc,
                                                        int          fd);
 
