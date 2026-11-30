@@ -192,6 +192,14 @@ meta_kms_plane_assignment_set_color (MetaKmsPlaneAssignment *plane_assignment,
   plane_assignment->color = color;
 }
 
+/* The buffer is BT.1886 content, decoded as compositing decodes it */
+void
+meta_kms_plane_assignment_set_bt1886 (MetaKmsPlaneAssignment *plane_assignment,
+                                      gboolean                bt1886)
+{
+  plane_assignment->bt1886 = bt1886;
+}
+
 /* A buffer in the PQ signal is tone mapped from @content_peak to
  * @display_peak (cd/m², 0 for unknown), as it would be composited */
 void

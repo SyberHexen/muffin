@@ -36,6 +36,8 @@ void meta_wayland_color_description_unref (MetaWaylandColorDescription *descript
 /* PQ transfer function with BT.2020 primaries, which HDR10 carries as is */
 gboolean meta_wayland_color_description_is_hdr10 (MetaWaylandColorDescription *description);
 
+gboolean meta_wayland_color_description_is_bt1886 (MetaWaylandColorDescription *description);
+
 gboolean meta_wayland_color_description_is_hdr (MetaWaylandColorDescription *description);
 
 gboolean meta_wayland_color_description_get_conversion (MetaWaylandColorDescription *description,

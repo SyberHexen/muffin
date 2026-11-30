@@ -33,6 +33,7 @@
 #include "backends/native/meta-drm-buffer.h"
 #include "backends/native/meta-kms-crtc.h"
 #include "backends/native/meta-kms-device.h"
+#include "backends/native/meta-kms-plane.h"
 #include "backends/native/meta-kms-update.h"
 #include "backends/native/meta-renderer-native.h"
 #include "compositor/meta-surface-actor-wayland.h"
@@ -173,6 +174,7 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
           MetaCrtc *crtc = NULL;
           gboolean pq_in_hardware = FALSE;
           gboolean scanout_pq = FALSE;
+          gboolean scanout_bt1886 = FALSE;
           graphene_rect_t src_rect;
           MetaRectangle view_layout;
           MetaWindowActor *window_actor = NULL;
@@ -303,8 +305,13 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
 
               scanout_pq = meta_wayland_color_description_is_hdr10 (
                 surface->color_management.description);
+              /* BT.1886 video is decoded as compositing would by the
+               * plane's 3D LUT */
+              scanout_bt1886 = !scanout_pq &&
+                meta_wayland_color_description_is_bt1886 (
+                  surface->color_management.description);
               reason = "content needs a color conversion";
-              if (!scanout_pq &&
+              if (!scanout_pq && !scanout_bt1886 &&
                   meta_wayland_color_description_needs_conversion (
                     surface->color_management.description))
                 goto reconcile;
@@ -320,13 +327,34 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
               meta_renderer_view_has_to_display (META_RENDERER_VIEW (stage_view)))
             goto reconcile;
 
+          /* On an output in the SDR encoding, BT.1886 video too, decoded as
+           * compositing would by the plane's color pipeline (atomic
+           * commits set it for each buffer) */
+          if (!pq_in_hardware &&
+              META_IS_RENDERER_VIEW (stage_view) &&
+              meta_renderer_view_get_color_mode (META_RENDERER_VIEW (stage_view)) !=
+              META_OUTPUT_COLOR_MODE_BT2100 &&
+              meta_wayland_color_description_is_bt1886 (surface->color_management.description))
+            {
+              MetaKmsCrtc *kms_crtc = meta_crtc_kms_get_kms_crtc (crtc);
+              MetaKmsDevice *kms_device = meta_kms_crtc_get_device (kms_crtc);
+              MetaKmsPlane *primary =
+                meta_kms_device_get_primary_plane_for (kms_device, kms_crtc);
+
+              scanout_bt1886 =
+                meta_kms_device_uses_atomic_mode_setting (kms_device) &&
+                meta_kms_crtc_can_take_plane_pipeline (kms_crtc) &&
+                primary && meta_kms_plane_get_bt2100_pipeline (primary);
+            }
+
           reason = "content not in the output's color mode";
           if (!pq_in_hardware &&
               META_IS_RENDERER_VIEW (stage_view) &&
               (meta_renderer_view_get_color_mode (META_RENDERER_VIEW (stage_view)) ==
                META_OUTPUT_COLOR_MODE_BT2100 ?
                !meta_wayland_color_description_is_hdr10 (surface->color_management.description) :
-               meta_wayland_color_description_needs_conversion (surface->color_management.description)))
+               (meta_wayland_color_description_needs_conversion (surface->color_management.description) &&
+                !scanout_bt1886)))
             goto reconcile;
 
           /* The plane shows the part of the buffer the surface shows (its
@@ -437,6 +465,8 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
               };
 
               meta_drm_buffer_set_pq (META_DRM_BUFFER (scanout), scanout_pq);
+              meta_drm_buffer_set_bt1886 (META_DRM_BUFFER (scanout),
+                                          scanout_bt1886);
               /* Tone mapped by the plane as compositing would */
               if (scanout_pq)
                 meta_drm_buffer_set_pq_peaks (

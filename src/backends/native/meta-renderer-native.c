@@ -1554,6 +1554,9 @@ meta_onscreen_native_flip_crtc (CoglOnscreen     *onscreen,
                                                     content_peak,
                                                     display_peak);
           }
+          meta_kms_plane_assignment_set_bt1886 (
+            plane_assignment,
+            meta_drm_buffer_is_bt1886 (onscreen_native->gbm.next_fb));
         }
       meta_crtc_kms_page_flip (crtc,
                                &page_flip_feedback,

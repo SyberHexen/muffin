@@ -91,6 +91,8 @@ struct _MetaKmsCrtc
     MetaKmsYuvMatrix plane_yuv;
     /* An HDR10 buffer's tone mapping (content, display peak, cd/m²) */
     float plane_peaks[2];
+    /* A BT.1886 buffer decoded as compositing decodes it */
+    gboolean plane_bt1886;
 
     /* The ramp last programmed, to program it again after a mode set */
     int ramp_size;
@@ -103,6 +105,7 @@ struct _MetaKmsCrtc
   struct {
     MetaKmsPlane *plane;          /* the plane we set it on, or NULL */
     MetaKmsYuvMatrix matrix;
+    gboolean bt1886;              /* and a BT.1886 buffer's decoding */
   } yuv_plane;
 
   /* Color state added to an atomic commit, taken as current once it went
@@ -118,10 +121,12 @@ struct _MetaKmsCrtc
     MetaKmsPlaneColor plane_color;
     MetaKmsYuvMatrix plane_yuv;
     float plane_peaks[2];
+    gboolean plane_bt1886;
 
     gboolean yuv_plane_set;
     MetaKmsPlane *yuv_plane;
     MetaKmsYuvMatrix yuv_matrix;
+    gboolean yuv_bt1886;
   } pending;
 
   /* The gamma ramp clients asked for: on outputs in the BT.2100 color mode
@@ -958,6 +963,7 @@ set_bt2100_in_plane_in_impl (MetaKmsImpl  *impl,
     {
       crtc->bt2100.plane_color = META_KMS_PLANE_COLOR_COMPOSITED;
       crtc->bt2100.plane_yuv = META_KMS_YUV_MATRIX_NONE;
+      crtc->bt2100.plane_bt1886 = FALSE;
     }
 
   crtc->bt2100.plane = task->plane;
@@ -1009,12 +1015,6 @@ meta_kms_crtc_wants_bt2100_in_plane (MetaKmsCrtc *crtc)
   return crtc->bt2100.plane != NULL;
 }
 
-gboolean
-meta_kms_crtc_is_bt2100_in_plane_programmed (MetaKmsCrtc *crtc)
-{
-  return crtc->bt2100.programmed_plane != NULL;
-}
-
 /**
  * meta_kms_crtc_can_take_plane_pipeline:
  *
@@ -1028,6 +1028,12 @@ gboolean
 meta_kms_crtc_can_take_plane_pipeline (MetaKmsCrtc *crtc)
 {
   return crtc->bt2100.plane != NULL || !crtc->color_pipeline.sdr_to_display;
+}
+
+gboolean
+meta_kms_crtc_is_bt2100_in_plane_programmed (MetaKmsCrtc *crtc)
+{
+  return crtc->bt2100.programmed_plane != NULL;
 }
 
 static gboolean
@@ -1124,6 +1130,15 @@ get_plane_yuv (MetaKmsCrtc *crtc)
                                          crtc->bt2100.plane_yuv;
 }
 
+/* Whether the plane's pipeline decodes BT.1886, or is to after the commit
+ * being built */
+static gboolean
+get_plane_bt1886 (MetaKmsCrtc *crtc)
+{
+  return crtc->pending.plane_color_set ? crtc->pending.plane_bt1886 :
+                                         crtc->bt2100.plane_bt1886;
+}
+
 static gboolean
 add_bt2100_in_plane (MetaKmsCrtc       *crtc,
                      int                fd,
@@ -1134,6 +1149,7 @@ add_bt2100_in_plane (MetaKmsCrtc       *crtc,
                      const uint16_t    *green,
                      const uint16_t    *blue,
                      MetaKmsYuvMatrix   yuv,
+                     gboolean           bt1886,
                      GError           **error)
 {
   MetaKmsPlane *plane = crtc->bt2100.plane;
@@ -1186,7 +1202,9 @@ add_bt2100_in_plane (MetaKmsCrtc       *crtc,
   neutral = size < 2 ||
             meta_color_transform_is_ramp_neutral (size, red, green, blue);
 
-  for (i = 0; i < pipeline->n_ops && !neutral; i++)
+  /* The 3D LUT applies the ramp, and decodes a BT.1886 buffer's signal as
+   * compositing does where the plane decoded the SDR encoding */
+  for (i = 0; i < pipeline->n_ops && (!neutral || bt1886); i++)
     {
       const MetaKmsColorop *op = &pipeline->ops[i];
       int n = (int) op->lut3d_size;
@@ -1196,8 +1214,9 @@ add_bt2100_in_plane (MetaKmsCrtc       *crtc,
         continue;
 
       lut = g_new (float, 3 * n * n * n);
-      meta_color_transform_get_pq_lut3d (n, crtc->bt2100.sdr_white,
-                                         size, red, green, blue, lut);
+      meta_color_transform_get_sdr_pq_lut3d (n, crtc->bt2100.sdr_white, bt1886,
+                                             neutral ? 0 : size,
+                                             red, green, blue, lut);
       if (!create_lut3d_blob (fd, blobs, n, lut, &lut3d_blob_id, error))
         return FALSE;
     }
@@ -1333,7 +1352,8 @@ meta_kms_crtc_program_bt2100_in_plane (MetaKmsCrtc     *crtc,
 
   req = drmModeAtomicAlloc ();
   if (!add_bt2100_in_plane (crtc, fd, req, blobs, size, red, green, blue,
-                            crtc->bt2100.plane_yuv, error))
+                            crtc->bt2100.plane_yuv, crtc->bt2100.plane_bt1886,
+                            error))
     {
       drmModeAtomicFree (req);
       destroy_blobs (fd, blobs);
@@ -1562,7 +1582,8 @@ meta_kms_crtc_add_color_state (MetaKmsCrtc       *crtc,
             return FALSE;
         }
       else if (!add_bt2100_in_plane (crtc, fd, req, blobs, size, red, green,
-                                     blue, get_plane_yuv (crtc), error))
+                                     blue, get_plane_yuv (crtc),
+                                     get_plane_bt1886 (crtc), error))
         return FALSE;
 
       crtc->pending.bt2100_plane = crtc->bt2100.plane;
@@ -1652,19 +1673,50 @@ meta_kms_crtc_add_color_state (MetaKmsCrtc       *crtc,
  * can't have it.
  */
 static gboolean
+add_sdr_plane_pipeline (MetaKmsCrtc       *crtc,
+                        int                fd,
+                        drmModeAtomicReq  *req,
+                        GArray            *blobs,
+                        MetaKmsPlane      *plane,
+                        MetaKmsYuvMatrix   yuv,
+                        gboolean           bt1886,
+                        GError           **error);
+
+static gboolean
 add_yuv_only_pipeline (MetaKmsCrtc       *crtc,
                        drmModeAtomicReq  *req,
                        MetaKmsPlane      *plane,
                        MetaKmsYuvMatrix   yuv,
                        GError           **error)
 {
+  return add_sdr_plane_pipeline (crtc, -1, req, NULL, plane, yuv, FALSE, error);
+}
+
+/*
+ * Adds @plane's color pipeline for a client buffer whose signal the output
+ * takes (no BT.2100 view in the plane): its YCbCr conversion (@yuv), and
+ * with @bt1886 its decoding as compositing does (a 2.4 power) to the SDR
+ * encoding, in the 3D LUT; the rest is bypassed.
+ */
+static gboolean
+add_sdr_plane_pipeline (MetaKmsCrtc       *crtc,
+                        int                fd,
+                        drmModeAtomicReq  *req,
+                        GArray            *blobs,
+                        MetaKmsPlane      *plane,
+                        MetaKmsYuvMatrix   yuv,
+                        gboolean           bt1886,
+                        GError           **error)
+{
   const MetaKmsBt2100Pipeline *pipeline =
     meta_kms_plane_get_bt2100_pipeline (plane);
   uint32_t plane_id = meta_kms_plane_get_id (plane);
+  uint32_t lut3d_blob_id = 0;
   gboolean added;
   int i;
 
-  if (!meta_kms_plane_supports_yuv_matrix (plane, yuv))
+  if (yuv != META_KMS_YUV_MATRIX_NONE &&
+      !meta_kms_plane_supports_yuv_matrix (plane, yuv))
     {
       g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
                    "Plane %u can't convert this YCbCr buffer", plane_id);
@@ -1679,6 +1731,21 @@ add_yuv_only_pipeline (MetaKmsCrtc       *crtc,
       return FALSE;
     }
 
+  for (i = 0; i < pipeline->n_ops && bt1886; i++)
+    {
+      const MetaKmsColorop *op = &pipeline->ops[i];
+      int n = (int) op->lut3d_size;
+      g_autofree float *lut = NULL;
+
+      if (op->role != META_KMS_COLOROP_ROLE_LUT3D)
+        continue;
+
+      lut = g_new (float, 3 * n * n * n);
+      meta_color_transform_get_bt1886_lut3d (n, lut);
+      if (!create_lut3d_blob (fd, blobs, n, lut, &lut3d_blob_id, error))
+        return FALSE;
+    }
+
   added = add_atomic_property (req, plane_id,
                                pipeline->color_pipeline_prop_id,
                                pipeline->color_pipeline);
@@ -1689,6 +1756,10 @@ add_yuv_only_pipeline (MetaKmsCrtc       *crtc,
 
       if (op->role == META_KMS_COLOROP_ROLE_YUV)
         added = add_yuv_op (req, pipeline, yuv);
+      else if (op->role == META_KMS_COLOROP_ROLE_LUT3D && lut3d_blob_id)
+        added = add_atomic_property (req, op->id, op->bypass_prop_id, 0) &&
+                add_atomic_property (req, op->id, op->data_prop_id,
+                                     lut3d_blob_id);
       else
         added = add_atomic_property (req, op->id, op->bypass_prop_id, 1);
     }
@@ -1696,7 +1767,7 @@ add_yuv_only_pipeline (MetaKmsCrtc       *crtc,
   if (!added)
     {
       g_set_error (error, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
-                   "Adding plane %u's YCbCr conversion to the commit failed",
+                   "Adding plane %u's color pipeline to the commit failed",
                    plane_id);
       return FALSE;
     }
@@ -1727,8 +1798,9 @@ meta_kms_crtc_add_bt2100_in_plane_again (MetaKmsCrtc       *crtc,
   /* A YCbCr buffer's conversion, without a BT.2100 view in the plane */
   if (!crtc->bt2100.plane)
     return !crtc->yuv_plane.plane ||
-           add_yuv_only_pipeline (crtc, req, crtc->yuv_plane.plane,
-                                  crtc->yuv_plane.matrix, error);
+           add_sdr_plane_pipeline (crtc, fd, req, blobs, crtc->yuv_plane.plane,
+                                   crtc->yuv_plane.matrix,
+                                   crtc->yuv_plane.bt1886, error);
 
   if (crtc->bt2100.programmed_plane != crtc->bt2100.plane)
     return TRUE;
@@ -1748,7 +1820,8 @@ meta_kms_crtc_add_bt2100_in_plane_again (MetaKmsCrtc       *crtc,
                               ramp,
                               ramp ? ramp + size : NULL,
                               ramp ? ramp + 2 * size : NULL,
-                              crtc->bt2100.plane_yuv, error);
+                              crtc->bt2100.plane_yuv,
+                              crtc->bt2100.plane_bt1886, error);
 }
 
 /**
@@ -1767,6 +1840,7 @@ meta_kms_crtc_color_state_committed (MetaKmsCrtc *crtc)
       crtc->bt2100.plane_yuv = crtc->pending.plane_yuv;
       crtc->bt2100.plane_peaks[0] = crtc->pending.plane_peaks[0];
       crtc->bt2100.plane_peaks[1] = crtc->pending.plane_peaks[1];
+      crtc->bt2100.plane_bt1886 = crtc->pending.plane_bt1886;
     }
 
   if (crtc->pending.yuv_plane_set)
@@ -1774,6 +1848,7 @@ meta_kms_crtc_color_state_committed (MetaKmsCrtc *crtc)
       crtc->pending.yuv_plane_set = FALSE;
       crtc->yuv_plane.plane = crtc->pending.yuv_plane;
       crtc->yuv_plane.matrix = crtc->pending.yuv_matrix;
+      crtc->yuv_plane.bt1886 = crtc->pending.yuv_bt1886;
     }
 
   if (!crtc->pending.added)
@@ -1939,25 +2014,32 @@ add_hdr10_scanout_pipeline (MetaKmsCrtc       *crtc,
  * buffer scanned out (see meta_kms_crtc_add_plane_color()) */
 static gboolean
 add_yuv_plane (MetaKmsCrtc       *crtc,
+               int                fd,
                drmModeAtomicReq  *req,
+               GArray            *blobs,
                MetaKmsYuvMatrix   yuv,
+               gboolean           bt1886,
                gboolean          *added,
                GError           **error)
 {
   MetaKmsPlane *plane;
 
-  if (crtc->pending.yuv_plane_set ? yuv == crtc->pending.yuv_matrix :
-                                    yuv == crtc->yuv_plane.matrix)
+  if (crtc->pending.yuv_plane_set ?
+      (yuv == crtc->pending.yuv_matrix && bt1886 == crtc->pending.yuv_bt1886) :
+      (yuv == crtc->yuv_plane.matrix && bt1886 == crtc->yuv_plane.bt1886))
     return TRUE;
 
-  if (yuv != META_KMS_YUV_MATRIX_NONE)
+  if (yuv != META_KMS_YUV_MATRIX_NONE || bt1886)
     {
       plane = meta_kms_device_get_primary_plane_for (crtc->device, crtc);
-      if (!plane || !add_yuv_only_pipeline (crtc, req, plane, yuv, error))
+      if (!plane || !meta_kms_plane_get_bt2100_pipeline (plane) ||
+          !add_sdr_plane_pipeline (crtc, fd, req, blobs, plane, yuv, bt1886,
+                                   error))
         {
-          if (!plane)
+          if (!plane || !meta_kms_plane_get_bt2100_pipeline (plane))
             g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
-                         "CRTC %u has no primary plane", crtc->id);
+                         "CRTC %u has no primary plane with a color pipeline",
+                         crtc->id);
           return FALSE;
         }
     }
@@ -1982,6 +2064,7 @@ add_yuv_plane (MetaKmsCrtc       *crtc,
   crtc->pending.yuv_plane_set = TRUE;
   crtc->pending.yuv_plane = plane;
   crtc->pending.yuv_matrix = yuv;
+  crtc->pending.yuv_bt1886 = bt1886;
   *added = TRUE;
 
   return TRUE;
@@ -1996,6 +2079,7 @@ meta_kms_crtc_add_plane_color (MetaKmsCrtc        *crtc,
                                MetaKmsYuvMatrix    yuv,
                                float               content_peak,
                                float               display_peak,
+                               gboolean            bt1886,
                                gboolean           *added,
                                GError            **error)
 {
@@ -2007,8 +2091,12 @@ meta_kms_crtc_add_plane_color (MetaKmsCrtc        *crtc,
 
   *added = FALSE;
 
+  /* Only a client buffer in the SDR encoding can be BT.1886 */
+  if (color != META_KMS_PLANE_COLOR_SCANOUT)
+    bt1886 = FALSE;
+
   if (!plane)
-    return add_yuv_plane (crtc, req, yuv, added, error);
+    return add_yuv_plane (crtc, fd, req, blobs, yuv, bt1886, added, error);
 
   /* Only an HDR10 buffer is tone mapped by the plane */
   if (color == META_KMS_PLANE_COLOR_SCANOUT_PQ)
@@ -2022,7 +2110,8 @@ meta_kms_crtc_add_plane_color (MetaKmsCrtc        *crtc,
   if (set_plane != plane ||
       (color == crtc->bt2100.plane_color && yuv == crtc->bt2100.plane_yuv &&
        peaks[0] == crtc->bt2100.plane_peaks[0] &&
-       peaks[1] == crtc->bt2100.plane_peaks[1]))
+       peaks[1] == crtc->bt2100.plane_peaks[1] &&
+       bt1886 == crtc->bt2100.plane_bt1886))
     return TRUE;
 
   size = crtc->bt2100.ramp_size;
@@ -2049,7 +2138,7 @@ meta_kms_crtc_add_plane_color (MetaKmsCrtc        *crtc,
                                 ramp,
                                 ramp ? ramp + size : NULL,
                                 ramp ? ramp + 2 * size : NULL,
-                                yuv, error))
+                                yuv, bt1886, error))
         return FALSE;
     }
 
@@ -2058,6 +2147,7 @@ meta_kms_crtc_add_plane_color (MetaKmsCrtc        *crtc,
   crtc->pending.plane_yuv = yuv;
   crtc->pending.plane_peaks[0] = peaks[0];
   crtc->pending.plane_peaks[1] = peaks[1];
+  crtc->pending.plane_bt1886 = bt1886;
   *added = TRUE;
 
   return TRUE;
@@ -2127,6 +2217,7 @@ meta_kms_crtc_clear_bt2100_in_plane (MetaKmsCrtc *crtc,
     plane = crtc->yuv_plane.plane;
   crtc->yuv_plane.plane = NULL;
   crtc->yuv_plane.matrix = META_KMS_YUV_MATRIX_NONE;
+  crtc->yuv_plane.bt1886 = FALSE;
 
   if (!plane)
     return;
