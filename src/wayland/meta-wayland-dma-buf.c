@@ -92,6 +92,12 @@ struct _MetaWaylandDmaBufBuffer
   uint32_t offsets[META_WAYLAND_DMA_BUF_MAX_FDS];
   uint32_t strides[META_WAYLAND_DMA_BUF_MAX_FDS];
 
+  /* The primary GPU couldn't import it for scanout or make it a
+   * framebuffer. That doesn't change for the buffer (for example amdgpu
+   * never makes framebuffers of dma-bufs another GPU allocated), so it
+   * isn't tried again each frame. */
+  gboolean scanout_failed;
+
   /* YUV buffers (NV12, P010): their planes, converted to an RGB texture
    * (the buffer's texture) each time the buffer is attached */
   CoglTexture *yuv_planes[2];
@@ -851,7 +857,7 @@ meta_wayland_dma_buf_try_acquire_scanout (MetaWaylandDmaBufBuffer *dma_buf,
         break;
     }
 
-  if (is_yuv_format (dma_buf->drm_format))
+  if (is_yuv_format (dma_buf->drm_format) || dma_buf->scanout_failed)
     return NULL;
 
   drm_format = drm_format_to_scanout_format (dma_buf->drm_format);
@@ -871,6 +877,7 @@ meta_wayland_dma_buf_try_acquire_scanout (MetaWaylandDmaBufBuffer *dma_buf,
   if (!gbm_bo)
     {
       g_debug ("Failed to import scanout gbm_bo: %s", g_strerror (errno));
+      dma_buf->scanout_failed = TRUE;
       return NULL;
     }
 
@@ -880,6 +887,7 @@ meta_wayland_dma_buf_try_acquire_scanout (MetaWaylandDmaBufBuffer *dma_buf,
   if (!fb)
     {
       g_debug ("Failed to create scanout buffer: %s", error->message);
+      dma_buf->scanout_failed = TRUE;
       gbm_bo_destroy (gbm_bo);
       return NULL;
   }
