@@ -26,10 +26,12 @@
 #include "compositor/meta-cullable.h"
 #include "compositor/meta-surface-actor-wayland.h"
 #include "compositor/meta-window-actor-wayland.h"
+#include "core/frame.h"
 #include "meta/meta-window-actor.h"
 #include "wayland/meta-wayland-buffer.h"
 #include "wayland/meta-wayland-single-pixel-buffer.h"
 #include "wayland/meta-wayland-surface.h"
+#include "wayland/meta-window-wayland.h"
 
 /*
  * The surface actors of a window, in the order of its surface tree: one
@@ -135,6 +137,31 @@ ClutterActor *
 meta_window_actor_wayland_get_surface_container (MetaWindowActorWayland *self)
 {
   return CLUTTER_ACTOR (self->surface_container);
+}
+
+/**
+ * meta_window_actor_wayland_sync_surface_container:
+ *
+ * Places the surfaces in the window actor: at its origin, or within the
+ * frame of a window Muffin decorates, whose window actor covers the frame
+ * with its invisible borders (see meta_window_wayland_set_server_decorated())
+ */
+void
+meta_window_actor_wayland_sync_surface_container (MetaWindowActorWayland *self)
+{
+  MetaWindow *window = meta_window_actor_get_meta_window (META_WINDOW_ACTOR (self));
+  float x = 0.0f, y = 0.0f;
+
+  if (window && window->frame)
+    {
+      MetaFrameBorders borders;
+
+      meta_window_wayland_get_frame_borders (window, &borders);
+      x = borders.total.left - window->custom_frame_extents.left;
+      y = borders.total.top - window->custom_frame_extents.top;
+    }
+
+  clutter_actor_set_position (CLUTTER_ACTOR (self->surface_container), x, y);
 }
 
 static gboolean

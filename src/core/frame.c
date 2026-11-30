@@ -30,11 +30,51 @@
 #include "core/bell.h"
 #include "core/keybindings-private.h"
 #include "meta/meta-x11-errors.h"
+#include "ui/theme-private.h"
 #include "x11/meta-x11-display-private.h"
 
 #define EVENT_MASK (SubstructureRedirectMask |                     \
                     StructureNotifyMask | SubstructureNotifyMask | \
                     ExposureMask | FocusChangeMask)
+
+/* Whether @frame is a Wayland window's: Muffin draws it, it has no X window */
+static gboolean
+frame_is_wayland (MetaFrame *frame)
+{
+  return frame->window->client_type == META_WINDOW_CLIENT_TYPE_WAYLAND;
+}
+
+/*
+ * A frame for a Wayland window Muffin decorates: the frame UI's geometry
+ * and drawing without an X window or a reparenting. It is sized in the
+ * theme's pixels (meta_theme_get_window_scaling_factor()), as X11 frames
+ * are in the X server's.
+ */
+static void
+ensure_wayland_frame (MetaWindow *window)
+{
+  MetaX11Display *x11_display = window->display->x11_display;
+  MetaFrame *frame;
+
+  /* The frame UI is GTK on the X11 display */
+  if (!x11_display || !x11_display->ui)
+    return;
+
+  frame = g_new0 (MetaFrame, 1);
+  frame->window = window;
+  frame->xwindow = None;
+  frame->rect = window->rect;
+  frame->borders_cached = FALSE;
+  frame->ui_frame = meta_ui_create_wayland_frame (x11_display->ui, window);
+
+  window->frame = frame;
+
+  meta_frame_update_style (frame);
+  meta_frame_update_title (frame);
+
+  meta_window_queue (window, META_QUEUE_CALC_SHOWING);
+  meta_window_queue (window, META_QUEUE_MOVE_RESIZE);
+}
 
 void
 meta_window_ensure_frame (MetaWindow *window)
@@ -46,6 +86,12 @@ meta_window_ensure_frame (MetaWindow *window)
 
   if (window->frame)
     return;
+
+  if (window->client_type == META_WINDOW_CLIENT_TYPE_WAYLAND)
+    {
+      ensure_wayland_frame (window);
+      return;
+    }
 
   x11_display = window->display->x11_display;
 
@@ -175,6 +221,18 @@ meta_window_destroy_frame (MetaWindow *window)
   meta_verbose ("Unframing window %s\n", window->desc);
 
   frame = window->frame;
+
+  if (frame_is_wayland (frame))
+    {
+      meta_ui_frame_unmanage (frame->ui_frame);
+      window->frame = NULL;
+      g_clear_pointer (&window->frame_bounds, cairo_region_destroy);
+      g_free (frame);
+
+      meta_window_queue (window, META_QUEUE_CALC_SHOWING);
+      meta_window_queue (window, META_QUEUE_MOVE_RESIZE);
+      return;
+    }
 
   meta_frame_calc_borders (frame, &borders);
 
@@ -348,6 +406,18 @@ scale_border_to_stage (MetaWindow *window,
 {
   int left, right, top, bottom;
 
+  /* A Wayland window's frame is drawn at the theme's scale */
+  if (window->client_type == META_WINDOW_CLIENT_TYPE_WAYLAND)
+    {
+      int scale = meta_theme_get_window_scaling_factor ();
+
+      border->left = (border->left + scale - 1) / scale;
+      border->right = (border->right + scale - 1) / scale;
+      border->top = (border->top + scale - 1) / scale;
+      border->bottom = (border->bottom + scale - 1) / scale;
+      return;
+    }
+
   meta_window_protocol_to_stage_size (window, border->left, border->right,
                                       &left, &right);
   meta_window_protocol_to_stage_size (window, border->top, border->bottom,
@@ -409,6 +479,22 @@ meta_frame_sync_to_window (MetaFrame *frame,
               frame->rect.x + frame->rect.width,
               frame->rect.y + frame->rect.height);
 
+  if (frame_is_wayland (frame))
+    {
+      int scale = meta_theme_get_window_scaling_factor ();
+      MetaFrameBorders borders;
+
+      /* The frame UI's size is the frame's with its invisible borders, as
+       * an X11 frame window's (frame->rect is the visible frame) */
+      meta_frame_calc_borders (frame, &borders);
+      meta_ui_frame_move_resize (frame->ui_frame, 0, 0,
+                                 (frame->rect.width + borders.invisible.left +
+                                  borders.invisible.right) * scale,
+                                 (frame->rect.height + borders.invisible.top +
+                                  borders.invisible.bottom) * scale);
+      return need_resize;
+    }
+
   meta_window_stage_to_protocol_point (frame->window,
                                        frame->rect.x, frame->rect.y,
                                        &protocol_x, &protocol_y,
@@ -437,8 +523,11 @@ meta_frame_get_frame_bounds (MetaFrame *frame)
   /* The frame UI works in protocol pixels; the only consumer of this is the
    * compositor, which clips the shadow in stage coordinates. */
   stage_width = 1 << 16;
-  meta_window_stage_to_protocol_size (frame->window, stage_width, 0,
-                                      &protocol_width, NULL);
+  if (frame_is_wayland (frame))
+    protocol_width = stage_width * meta_theme_get_window_scaling_factor ();
+  else
+    meta_window_stage_to_protocol_size (frame->window, stage_width, 0,
+                                        &protocol_width, NULL);
 
   if (protocol_width != stage_width)
     {
@@ -475,6 +564,10 @@ meta_frame_set_screen_cursor (MetaFrame	*frame,
   MetaX11Display *x11_display;
   Cursor xcursor;
   if (cursor == frame->current_cursor)
+    return;
+
+  /* A Wayland frame's cursor is the pointer's, set where it is handled */
+  if (frame_is_wayland (frame))
     return;
 
   frame->current_cursor = cursor;

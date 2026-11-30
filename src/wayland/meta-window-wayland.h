@@ -85,4 +85,10 @@ void meta_window_wayland_maybe_send_configure (MetaWindow *window);
 void meta_window_wayland_schedule_maximize_transition (MetaWindow *window);
 gboolean meta_window_wayland_has_been_shown (MetaWindow *window);
 
+void meta_window_wayland_set_server_decorated (MetaWindow *window,
+                                               gboolean    server_decorated);
+
+void meta_window_wayland_get_frame_borders (MetaWindow       *window,
+                                           MetaFrameBorders *borders);
+
 #endif

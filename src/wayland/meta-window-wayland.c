@@ -36,6 +36,7 @@
 #include "compositor/meta-window-actor-private.h"
 #include "core/boxes-private.h"
 #include "core/stack-tracker.h"
+#include "core/frame.h"
 #include "core/window-private.h"
 #include "meta/meta-x11-errors.h"
 #include "wayland/meta-wayland-actor-surface.h"
@@ -75,6 +76,11 @@ struct _MetaWindowWayland
   cairo_surface_t *icon;
   cairo_surface_t *mini_icon;
   gboolean icon_dirty;
+
+  /* The borders of the frame Muffin draws, as last fitted around the
+   * client: a new state's borders (none invisible when maximized) take
+   * effect with the size the client draws for it */
+  MetaFrameBorders frame_borders;
 };
 
 struct _MetaWindowWaylandClass
@@ -262,6 +268,28 @@ meta_window_wayland_grab_op_ended (MetaWindow *window,
   META_WINDOW_CLASS (meta_window_wayland_parent_class)->grab_op_ended (window, op);
 }
 
+/* Whether the client is to change size: with a frame Muffin draws, the
+ * client's size is its rect's within the borders it was fitted with, and
+ * new borders (a theme change) change it with the same frame size, as
+ * an X11 client's */
+static gboolean
+client_size_changes (MetaWindow    *window,
+                     MetaRectangle *constrained_rect,
+                     MetaRectangle *configured_rect)
+{
+  MetaWindowWayland *wl_window = META_WINDOW_WAYLAND (window);
+  MetaFrameBorders *fitted = &wl_window->frame_borders;
+
+  if (!window->frame)
+    return (constrained_rect->width != window->rect.width ||
+            constrained_rect->height != window->rect.height);
+
+  return (configured_rect->width !=
+          window->rect.width - fitted->visible.left - fitted->visible.right ||
+          configured_rect->height !=
+          window->rect.height - fitted->visible.top - fitted->visible.bottom);
+}
+
 static void
 meta_window_wayland_move_resize_internal (MetaWindow                *window,
                                           MetaGravity                gravity,
@@ -282,8 +310,6 @@ meta_window_wayland_move_resize_internal (MetaWindow                *window,
   int new_buffer_x;
   int new_buffer_y;
 
-  g_assert (window->frame == NULL);
-
   /* don't do anything if we're dropping the window, see #751847 */
   if (window->unmanaging)
     return;
@@ -299,6 +325,18 @@ meta_window_wayland_move_resize_internal (MetaWindow                *window,
 
   configured_rect.width = constrained_rect.width;
   configured_rect.height = constrained_rect.height;
+
+  /* A window Muffin decorates gets the size within its frame: the window's
+   * rect is the frame's (see meta_window_wayland_set_server_decorated()) */
+  if (window->frame)
+    {
+      MetaRectangle client_rect;
+
+      meta_window_frame_rect_to_client_rect (window, &constrained_rect,
+                                             &client_rect);
+      configured_rect.width = client_rect.width;
+      configured_rect.height = client_rect.height;
+    }
 
   /* For wayland clients, the size is completely determined by the client,
    * and while this allows to avoid some trickery with frames and the resulting
@@ -384,8 +422,8 @@ meta_window_wayland_move_resize_internal (MetaWindow                *window,
               break;
             }
         }
-      else if (constrained_rect.width != window->rect.width ||
-               constrained_rect.height != window->rect.height ||
+      else if (client_size_changes (window, &constrained_rect,
+                                    &configured_rect) ||
                flags & META_MOVE_RESIZE_STATE_CHANGED)
         {
           MetaWaylandWindowConfiguration *configuration;
@@ -455,8 +493,39 @@ meta_window_wayland_move_resize_internal (MetaWindow                *window,
       window->placement.current.rel_y = rel_y;
     }
 
-  new_buffer_x = new_x - window->custom_frame_extents.left;
-  new_buffer_y = new_y - window->custom_frame_extents.top;
+  if (window->frame && can_move_now)
+    {
+      MetaFrameBorders borders;
+
+      /* The window actor covers the frame with its invisible borders, as an
+       * X11 frame window does; the surfaces are placed in it (see
+       * meta_window_actor_wayland_sync_surface_container()) */
+      meta_frame_calc_borders (window->frame, &borders);
+      /* New borders place the client anew in the same buffer rect */
+      if (memcmp (&borders, &wl_window->frame_borders, sizeof (borders)) != 0)
+        *result |= META_MOVE_RESIZE_RESULT_RESIZED;
+      wl_window->frame_borders = borders;
+      new_buffer_x = new_x - borders.invisible.left;
+      new_buffer_y = new_y - borders.invisible.top;
+      window->buffer_rect.width = window->rect.width +
+                                  borders.invisible.left + borders.invisible.right;
+      window->buffer_rect.height = window->rect.height +
+                                   borders.invisible.top + borders.invisible.bottom;
+      window->frame->rect = window->rect;
+      meta_frame_sync_to_window (window->frame, TRUE);
+    }
+  else if (window->frame)
+    {
+      /* The client is yet to draw the size it was configured with: the frame
+       * keeps the borders it was fitted with */
+      new_buffer_x = new_x - wl_window->frame_borders.invisible.left;
+      new_buffer_y = new_y - wl_window->frame_borders.invisible.top;
+    }
+  else
+    {
+      new_buffer_x = new_x - window->custom_frame_extents.left;
+      new_buffer_y = new_y - window->custom_frame_extents.top;
+    }
 
   if (new_buffer_x != window->buffer_rect.x ||
       new_buffer_y != window->buffer_rect.y)
@@ -1265,6 +1334,16 @@ meta_window_wayland_finish_move_resize (MetaWindow              *window,
         }
     }
 
+  /* Sizes so far are the client's; a frame Muffin draws is around it */
+  if (window->frame)
+    {
+      MetaFrameBorders borders;
+
+      meta_frame_calc_borders (window->frame, &borders);
+      rect.width += borders.visible.left + borders.visible.right;
+      rect.height += borders.visible.top + borders.visible.bottom;
+    }
+
   if (rect.x != window->rect.x || rect.y != window->rect.y)
     flags |= META_MOVE_RESIZE_MOVE_ACTION;
 
@@ -1302,10 +1381,17 @@ meta_window_wayland_finish_move_resize (MetaWindow              *window,
         (window->saved_rect.width <= 1 || window->saved_rect.height <= 1) &&
         new_geom.width > 1 && new_geom.height > 1)
       {
+        MetaRectangle client_rect = {
+          .width = new_geom.width,
+          .height = new_geom.height,
+        };
+        MetaRectangle frame_rect;
+
+        meta_window_client_rect_to_frame_rect (window, &client_rect, &frame_rect);
         window->saved_rect.x = window->rect.x;
         window->saved_rect.y = window->rect.y;
-        window->saved_rect.width = new_geom.width;
-        window->saved_rect.height = new_geom.height;
+        window->saved_rect.width = frame_rect.width;
+        window->saved_rect.height = frame_rect.height;
       }
 
     if (do_maximize_transition)
@@ -1327,6 +1413,45 @@ meta_window_wayland_finish_move_resize (MetaWindow              *window,
   }
 
   g_clear_pointer (&acked_configuration, meta_wayland_window_configuration_free);
+}
+
+/**
+ * meta_window_wayland_set_server_decorated:
+ * @server_decorated: whether Muffin draws the window's frame
+ *
+ * A window decorated by Muffin gets a frame like an X11 window's: its rect
+ * is the frame's, and the client is configured with the size within it.
+ */
+void
+meta_window_wayland_set_server_decorated (MetaWindow *window,
+                                          gboolean    server_decorated)
+{
+  if (server_decorated == (window->frame != NULL))
+    return;
+
+  if (server_decorated)
+    {
+      window->decorated = TRUE;
+      meta_window_ensure_frame (window);
+    }
+  else
+    {
+      meta_window_destroy_frame (window);
+    }
+}
+
+/**
+ * meta_window_wayland_get_frame_borders:
+ *
+ * The borders of the frame Muffin draws for @window, as fitted around the
+ * client's current size; they can differ from the frame's current borders
+ * while the client is yet to draw the size of a new state.
+ */
+void
+meta_window_wayland_get_frame_borders (MetaWindow       *window,
+                                       MetaFrameBorders *borders)
+{
+  *borders = META_WINDOW_WAYLAND (window)->frame_borders;
 }
 
 void
