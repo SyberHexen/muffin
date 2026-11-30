@@ -22,6 +22,8 @@
 
 #include <float.h>
 
+#include "compositor/clutter-utils.h"
+#include "compositor/meta-cullable.h"
 #include "compositor/meta-surface-actor-wayland.h"
 #include "compositor/meta-window-actor-wayland.h"
 #include "meta/meta-window-actor.h"
@@ -29,18 +31,111 @@
 #include "wayland/meta-wayland-single-pixel-buffer.h"
 #include "wayland/meta-wayland-surface.h"
 
+/*
+ * The surface actors of a window, in the order of its surface tree: one
+ * child of the window actor, so they can be placed together inside it
+ * (within the frame of a window Muffin decorates).
+ */
+struct _MetaSurfaceContainerActorWayland
+{
+  ClutterActor parent;
+
+  MetaWindowActor *window_actor;
+};
+
+static void surface_container_cullable_iface_init (MetaCullableInterface *iface);
+
+G_DEFINE_TYPE_WITH_CODE (MetaSurfaceContainerActorWayland,
+                         meta_surface_container_actor_wayland,
+                         CLUTTER_TYPE_ACTOR,
+                         G_IMPLEMENT_INTERFACE (META_TYPE_CULLABLE,
+                                                surface_container_cullable_iface_init))
+
 struct _MetaWindowActorWayland
 {
   MetaWindowActor parent;
+
+  MetaSurfaceContainerActorWayland *surface_container;
 };
 
 G_DEFINE_TYPE (MetaWindowActorWayland, meta_window_actor_wayland, META_TYPE_WINDOW_ACTOR)
 
 typedef struct _SurfaceTreeTraverseData
 {
-  MetaWindowActor *window_actor;
+  ClutterActor *surface_container;
   int index;
 } SurfaceTreeTraverseData;
+
+static void
+surface_container_cull_out (MetaCullable   *cullable,
+                            cairo_region_t *unobscured_region,
+                            cairo_region_t *clip_region)
+{
+  meta_cullable_cull_out_children (cullable, unobscured_region, clip_region);
+}
+
+static gboolean
+surface_container_is_untransformed (MetaCullable *cullable)
+{
+  MetaSurfaceContainerActorWayland *surface_container =
+    META_SURFACE_CONTAINER_ACTOR_WAYLAND (cullable);
+  ClutterActor *actor = CLUTTER_ACTOR (cullable);
+  float width, height;
+  graphene_point3d_t verts[4];
+  int geometry_scale;
+
+  clutter_actor_get_size (actor, &width, &height);
+  clutter_actor_get_abs_allocation_vertices (actor, verts);
+
+  geometry_scale =
+    meta_window_actor_get_geometry_scale (surface_container->window_actor);
+
+  return meta_actor_vertices_are_untransformed (verts,
+                                                width * geometry_scale,
+                                                height * geometry_scale,
+                                                NULL, NULL);
+}
+
+static void
+surface_container_reset_culling (MetaCullable *cullable)
+{
+  meta_cullable_reset_culling_children (cullable);
+}
+
+static void
+surface_container_cullable_iface_init (MetaCullableInterface *iface)
+{
+  iface->cull_out = surface_container_cull_out;
+  iface->is_untransformed = surface_container_is_untransformed;
+  iface->reset_culling = surface_container_reset_culling;
+}
+
+static void
+surface_container_dispose (GObject *object)
+{
+  clutter_actor_remove_all_children (CLUTTER_ACTOR (object));
+
+  G_OBJECT_CLASS (meta_surface_container_actor_wayland_parent_class)->dispose (object);
+}
+
+static void
+meta_surface_container_actor_wayland_class_init (MetaSurfaceContainerActorWaylandClass *klass)
+{
+  GObjectClass *object_class = G_OBJECT_CLASS (klass);
+
+  object_class->dispose = surface_container_dispose;
+}
+
+static void
+meta_surface_container_actor_wayland_init (MetaSurfaceContainerActorWayland *self)
+{
+}
+
+ClutterActor *
+meta_window_actor_wayland_get_surface_container (MetaWindowActorWayland *self)
+{
+  return CLUTTER_ACTOR (self->surface_container);
+}
 
 static gboolean
 get_surface_actor_list (GNode    *node,
@@ -64,7 +159,7 @@ set_surface_actor_index (GNode    *node,
 {
   MetaWaylandSurface *surface = node->data;
   SurfaceTreeTraverseData *traverse_data = data;
-  ClutterActor *window_actor = CLUTTER_ACTOR (traverse_data->window_actor);
+  ClutterActor *container = traverse_data->surface_container;
   MetaSurfaceActor *meta_surface_actor = meta_wayland_surface_get_actor (surface);
   ClutterActor *surface_actor;
   ClutterActor *parent;
@@ -76,22 +171,22 @@ set_surface_actor_index (GNode    *node,
   parent = clutter_actor_get_parent (surface_actor);
 
   /* A layer surface nests its subsurface actors under its own actor. */
-  if (parent && parent != window_actor)
+  if (parent && parent != container)
     return FALSE;
 
   if (parent)
     {
-      if (clutter_actor_get_child_at_index (window_actor, traverse_data->index) !=
+      if (clutter_actor_get_child_at_index (container, traverse_data->index) !=
           surface_actor)
         {
-          clutter_actor_set_child_at_index (window_actor,
+          clutter_actor_set_child_at_index (container,
                                             surface_actor,
                                             traverse_data->index);
         }
     }
   else
     {
-      clutter_actor_insert_child_at_index (window_actor,
+      clutter_actor_insert_child_at_index (container,
                                            surface_actor,
                                            traverse_data->index);
     }
@@ -104,6 +199,8 @@ set_surface_actor_index (GNode    *node,
 void
 meta_window_actor_wayland_rebuild_surface_tree (MetaWindowActor *actor)
 {
+  MetaWindowActorWayland *self = META_WINDOW_ACTOR_WAYLAND (actor);
+  ClutterActor *container = CLUTTER_ACTOR (self->surface_container);
   MetaSurfaceActor *surface_actor =
     meta_window_actor_get_surface (actor);
   MetaWaylandSurface *surface = meta_surface_actor_wayland_get_surface (
@@ -121,18 +218,18 @@ meta_window_actor_wayland_rebuild_surface_tree (MetaWindowActor *actor)
                    get_surface_actor_list,
                    &surface_actors);
 
-  children = clutter_actor_get_children (CLUTTER_ACTOR (actor));
+  children = clutter_actor_get_children (container);
   for (l = children; l; l = l->next)
     {
       ClutterActor *child_actor = l->data;
 
       if (META_IS_SURFACE_ACTOR_WAYLAND (child_actor) &&
           !g_list_find (surface_actors, child_actor))
-        clutter_actor_remove_child (CLUTTER_ACTOR (actor), child_actor);
+        clutter_actor_remove_child (container, child_actor);
     }
 
   traverse_data = (SurfaceTreeTraverseData) {
-    .window_actor = actor,
+    .surface_container = container,
     .index = 0,
   };
 
@@ -200,23 +297,36 @@ meta_window_actor_wayland_update_regions (MetaWindowActor *actor)
 static void
 meta_window_actor_wayland_dispose (GObject *object)
 {
+  MetaWindowActorWayland *self = META_WINDOW_ACTOR_WAYLAND (object);
   MetaWindowActor *window_actor = META_WINDOW_ACTOR (object);
   MetaSurfaceActor *surface_actor =
   meta_window_actor_get_surface (window_actor);
   GList *children;
   GList *l;
 
-  children = clutter_actor_get_children (CLUTTER_ACTOR (window_actor));
-  for (l = children; l; l = l->next)
+  if (self->surface_container)
     {
-      ClutterActor *child_actor = l->data;
+      ClutterActor *container = CLUTTER_ACTOR (self->surface_container);
 
-      if (META_IS_SURFACE_ACTOR_WAYLAND (child_actor) &&
-        child_actor != CLUTTER_ACTOR (surface_actor))
-        clutter_actor_remove_child (CLUTTER_ACTOR (window_actor), child_actor);
+      /* The subsurfaces' actors; the main surface's is the window actor's
+       * own (see meta_window_actor_dispose()) */
+      children = clutter_actor_get_children (container);
+      for (l = children; l; l = l->next)
+        {
+          ClutterActor *child_actor = l->data;
+
+          if (META_IS_SURFACE_ACTOR_WAYLAND (child_actor) &&
+              child_actor != CLUTTER_ACTOR (surface_actor))
+            clutter_actor_remove_child (container, child_actor);
+        }
+      g_list_free (children);
+
+      /* Before the window actor's dispose, which destroys its children:
+       * the container's only unparents the surface actors, which their
+       * surfaces own */
+      g_clear_pointer ((ClutterActor **) &self->surface_container,
+                       clutter_actor_destroy);
     }
-
-  g_list_free (children);
 
   G_OBJECT_CLASS (meta_window_actor_wayland_parent_class)->dispose (object);
 }
@@ -225,7 +335,8 @@ static MetaSurfaceActor *
 meta_window_actor_wayland_get_scanout_candidate (MetaWindowActor  *actor,
                                                  const char      **reason)
 {
-  ClutterActor *self = CLUTTER_ACTOR (actor);
+  ClutterActor *self =
+    CLUTTER_ACTOR (META_WINDOW_ACTOR_WAYLAND (actor)->surface_container);
   ClutterActorIter iter;
   ClutterActor *child;
   MetaSurfaceActor *topmost = NULL;
@@ -335,4 +446,9 @@ meta_window_actor_wayland_class_init (MetaWindowActorWaylandClass *klass)
 static void
 meta_window_actor_wayland_init (MetaWindowActorWayland *self)
 {
+  self->surface_container =
+    g_object_new (META_TYPE_SURFACE_CONTAINER_ACTOR_WAYLAND, NULL);
+  self->surface_container->window_actor = META_WINDOW_ACTOR (self);
+  clutter_actor_add_child (CLUTTER_ACTOR (self),
+                           CLUTTER_ACTOR (self->surface_container));
 }
