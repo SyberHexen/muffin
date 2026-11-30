@@ -30,6 +30,8 @@ typedef struct _MetaDrmBufferPrivate
 {
   gboolean pq;
   MetaKmsYuvMatrix yuv_matrix;
+  float content_peak;
+  float display_peak;
   gboolean has_scanout_src;
   MetaFixed16Rectangle scanout_src;
 } MetaDrmBufferPrivate;
@@ -82,6 +84,36 @@ meta_drm_buffer_get_yuv_matrix (MetaDrmBuffer *buffer)
   MetaDrmBufferPrivate *priv = meta_drm_buffer_get_instance_private (buffer);
 
   return priv->yuv_matrix;
+}
+
+/**
+ * meta_drm_buffer_set_pq_peaks:
+ * @content_peak: the content's peak luminance, in cd/m²
+ * @display_peak: the display's, 0 if unknown
+ *
+ * For a buffer in the PQ signal (see meta_drm_buffer_set_pq()): the
+ * luminances it is tone mapped between, as it would be composited.
+ */
+void
+meta_drm_buffer_set_pq_peaks (MetaDrmBuffer *buffer,
+                              float          content_peak,
+                              float          display_peak)
+{
+  MetaDrmBufferPrivate *priv = meta_drm_buffer_get_instance_private (buffer);
+
+  priv->content_peak = content_peak;
+  priv->display_peak = display_peak;
+}
+
+void
+meta_drm_buffer_get_pq_peaks (MetaDrmBuffer *buffer,
+                              float         *content_peak,
+                              float         *display_peak)
+{
+  MetaDrmBufferPrivate *priv = meta_drm_buffer_get_instance_private (buffer);
+
+  *content_peak = priv->content_peak;
+  *display_peak = priv->display_peak;
 }
 
 /**

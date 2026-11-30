@@ -60,6 +60,8 @@ typedef struct _MetaKmsPlaneAssignment
 
   MetaKmsPlaneColor color;
   MetaKmsYuvMatrix yuv_matrix;
+  float content_peak;             /* a PQ buffer's tone mapping, cd/m² */
+  float display_peak;
 
   /* Cursor planes pass a GEM handle as fb_id; a framebuffer made from it
    * (for atomic commits) needs the buffer's layout. 0 if unknown. */

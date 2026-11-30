@@ -49,6 +49,16 @@ void meta_color_transform_get_pq_lut3d (int             size,
                                         const uint16_t *blue,
                                         float          *lut);
 
+void meta_color_transform_get_hdr10_lut3d (int             size,
+                                           float           sdr_white,
+                                           float           src_peak,
+                                           float           dst_peak,
+                                           int             ramp_size,
+                                           const uint16_t *red,
+                                           const uint16_t *green,
+                                           const uint16_t *blue,
+                                           float          *lut);
+
 gboolean meta_color_transform_is_ramp_neutral (int             size,
                                                const uint16_t *red,
                                                const uint16_t *green,

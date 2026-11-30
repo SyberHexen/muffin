@@ -89,6 +89,8 @@ struct _MetaKmsCrtc
     /* What the plane shows (see meta_kms_crtc_add_plane_color()) */
     MetaKmsPlaneColor plane_color;
     MetaKmsYuvMatrix plane_yuv;
+    /* An HDR10 buffer's tone mapping (content, display peak, cd/m²) */
+    float plane_peaks[2];
 
     /* The ramp last programmed, to program it again after a mode set */
     int ramp_size;
@@ -115,6 +117,7 @@ struct _MetaKmsCrtc
     gboolean plane_color_set;
     MetaKmsPlaneColor plane_color;
     MetaKmsYuvMatrix plane_yuv;
+    float plane_peaks[2];
 
     gboolean yuv_plane_set;
     MetaKmsPlane *yuv_plane;
@@ -921,6 +924,18 @@ to_s31_32 (double v)
 static MetaKmsPlane * get_plane_with_bt2100_pipeline (MetaKmsCrtc *crtc,
                                                       int          fd);
 
+static gboolean add_hdr10_scanout_pipeline (MetaKmsCrtc       *crtc,
+                                            int                fd,
+                                            drmModeAtomicReq  *req,
+                                            GArray            *blobs,
+                                            MetaKmsYuvMatrix   yuv,
+                                            const float        peaks[2],
+                                            int                size,
+                                            const uint16_t    *red,
+                                            const uint16_t    *green,
+                                            const uint16_t    *blue,
+                                            GError           **error);
+
 /**
  * meta_kms_crtc_set_bt2100_in_plane:
  * @plane: (nullable): the CRTC's primary plane, with a BT.2100 pipeline
@@ -1030,6 +1045,39 @@ add_atomic_property (drmModeAtomicReq *req,
 /* Adds the plane color pipeline chosen with meta_kms_crtc_set_bt2100_in_plane()
  * to @req, and the CRTC's own decode, matrix and ramp taken out; the blobs
  * it creates are appended to @blobs, to be destroyed after the commit */
+/* A 3D LUT blob of @n³ R, G, B triplets (see
+ * meta_color_transform_get_pq_lut3d()), appended to @blobs */
+static gboolean
+create_lut3d_blob (int           fd,
+                   GArray       *blobs,
+                   int           n,
+                   const float  *lut,
+                   uint32_t     *blob_id,
+                   GError      **error)
+{
+  g_autofree struct drm_color_lut32 *entries = NULL;
+  int j;
+
+  entries = g_new0 (struct drm_color_lut32, n * n * n);
+  for (j = 0; j < n * n * n; j++)
+    {
+      entries[j].red = (uint32_t) (CLAMP (lut[3 * j], 0.0f, 1.0f) * 4294967295.0 + 0.5);
+      entries[j].green = (uint32_t) (CLAMP (lut[3 * j + 1], 0.0f, 1.0f) * 4294967295.0 + 0.5);
+      entries[j].blue = (uint32_t) (CLAMP (lut[3 * j + 2], 0.0f, 1.0f) * 4294967295.0 + 0.5);
+    }
+
+  if (drmModeCreatePropertyBlob (fd, entries, sizeof (*entries) * n * n * n,
+                                 blob_id) != 0)
+    {
+      g_set_error (error, G_IO_ERROR, g_io_error_from_errno (errno),
+                   "Creating the 3D LUT failed: %s", g_strerror (errno));
+      return FALSE;
+    }
+  g_array_append_val (blobs, *blob_id);
+
+  return TRUE;
+}
+
 static gboolean
 add_yuv_op (drmModeAtomicReq             *req,
             const MetaKmsBt2100Pipeline  *pipeline,
@@ -1128,8 +1176,6 @@ add_bt2100_in_plane (MetaKmsCrtc       *crtc,
       const MetaKmsColorop *op = &pipeline->ops[i];
       int n = (int) op->lut3d_size;
       g_autofree float *lut = NULL;
-      g_autofree struct drm_color_lut32 *entries = NULL;
-      int j;
 
       if (op->role != META_KMS_COLOROP_ROLE_LUT3D)
         continue;
@@ -1137,24 +1183,8 @@ add_bt2100_in_plane (MetaKmsCrtc       *crtc,
       lut = g_new (float, 3 * n * n * n);
       meta_color_transform_get_pq_lut3d (n, crtc->bt2100.sdr_white,
                                          size, red, green, blue, lut);
-
-      entries = g_new0 (struct drm_color_lut32, n * n * n);
-      for (j = 0; j < n * n * n; j++)
-        {
-          entries[j].red = (uint32_t) (CLAMP (lut[3 * j], 0.0f, 1.0f) * 4294967295.0 + 0.5);
-          entries[j].green = (uint32_t) (CLAMP (lut[3 * j + 1], 0.0f, 1.0f) * 4294967295.0 + 0.5);
-          entries[j].blue = (uint32_t) (CLAMP (lut[3 * j + 2], 0.0f, 1.0f) * 4294967295.0 + 0.5);
-        }
-
-      if (drmModeCreatePropertyBlob (fd, entries,
-                                     sizeof (*entries) * n * n * n,
-                                     &lut3d_blob_id) != 0)
-        {
-          g_set_error (error, G_IO_ERROR, g_io_error_from_errno (errno),
-                       "Creating the 3D LUT failed: %s", g_strerror (errno));
-          return FALSE;
-        }
-      g_array_append_val (blobs, lut3d_blob_id);
+      if (!create_lut3d_blob (fd, blobs, n, lut, &lut3d_blob_id, error))
+        return FALSE;
     }
 
   added = add_atomic_property (req, plane_id,
@@ -1501,16 +1531,23 @@ meta_kms_crtc_add_color_state (MetaKmsCrtc       *crtc,
 
   if (crtc->bt2100.plane)
     {
-      /* A client buffer in the PQ signal is scanned out past the pipeline:
-       * the ramp goes in once the view is composited again (see
+      /* A client buffer in the PQ signal is scanned out past the conversion,
+       * with the ramp in its own pipeline (see
        * meta_kms_crtc_add_plane_color()) */
       gboolean scanning_out_pq =
         crtc->bt2100.programmed_plane == crtc->bt2100.plane &&
         crtc->bt2100.plane_color == META_KMS_PLANE_COLOR_SCANOUT_PQ;
 
-      if (!scanning_out_pq &&
-          !add_bt2100_in_plane (crtc, fd, req, blobs, size, red, green, blue,
-                                get_plane_yuv (crtc), error))
+      if (scanning_out_pq)
+        {
+          if (!add_hdr10_scanout_pipeline (crtc, fd, req, blobs,
+                                           crtc->bt2100.plane_yuv,
+                                           crtc->bt2100.plane_peaks,
+                                           size, red, green, blue, error))
+            return FALSE;
+        }
+      else if (!add_bt2100_in_plane (crtc, fd, req, blobs, size, red, green,
+                                     blue, get_plane_yuv (crtc), error))
         return FALSE;
 
       crtc->pending.bt2100_plane = crtc->bt2100.plane;
@@ -1681,11 +1718,16 @@ meta_kms_crtc_add_bt2100_in_plane_again (MetaKmsCrtc       *crtc,
   if (crtc->bt2100.programmed_plane != crtc->bt2100.plane)
     return TRUE;
 
-  /* An HDR10 buffer, past the conversion (YCbCr: but for its own) */
+  /* An HDR10 buffer, past the conversion */
   if (crtc->bt2100.plane_color == META_KMS_PLANE_COLOR_SCANOUT_PQ)
-    return crtc->bt2100.plane_yuv == META_KMS_YUV_MATRIX_NONE ||
-           add_yuv_only_pipeline (crtc, req, crtc->bt2100.plane,
-                                  crtc->bt2100.plane_yuv, error);
+    return add_hdr10_scanout_pipeline (crtc, fd, req, blobs,
+                                       crtc->bt2100.plane_yuv,
+                                       crtc->bt2100.plane_peaks,
+                                       size,
+                                       ramp,
+                                       ramp ? ramp + size : NULL,
+                                       ramp ? ramp + 2 * size : NULL,
+                                       error);
 
   return add_bt2100_in_plane (crtc, fd, req, blobs, size,
                               ramp,
@@ -1708,6 +1750,8 @@ meta_kms_crtc_color_state_committed (MetaKmsCrtc *crtc)
       crtc->pending.plane_color_set = FALSE;
       crtc->bt2100.plane_color = crtc->pending.plane_color;
       crtc->bt2100.plane_yuv = crtc->pending.plane_yuv;
+      crtc->bt2100.plane_peaks[0] = crtc->pending.plane_peaks[0];
+      crtc->bt2100.plane_peaks[1] = crtc->pending.plane_peaks[1];
     }
 
   if (crtc->pending.yuv_plane_set)
@@ -1775,6 +1819,107 @@ meta_kms_crtc_destroy_blobs (int     fd,
  * through it, with all of its state: the plane is rebuilt for the buffer's
  * format, which drops a pipeline it isn't given on amdgpu before DCN 3.2.
  */
+/*
+ * Adds the plane's color pipeline for an HDR10 buffer scanned out on an
+ * output whose plane converts its view to PQ: the buffer already is the PQ
+ * signal, so it skips the conversion, but gets what compositing it would
+ * do: its tone mapping from the content's to the display's peak (@peaks,
+ * see meta_color_transform_get_hdr10_lut3d()) and the gamma ramp, in the
+ * 3D LUT, and its YCbCr conversion. With none of them, the pipeline goes
+ * out.
+ */
+static gboolean
+add_hdr10_scanout_pipeline (MetaKmsCrtc       *crtc,
+                            int                fd,
+                            drmModeAtomicReq  *req,
+                            GArray            *blobs,
+                            MetaKmsYuvMatrix   yuv,
+                            const float        peaks[2],
+                            int                size,
+                            const uint16_t    *red,
+                            const uint16_t    *green,
+                            const uint16_t    *blue,
+                            GError           **error)
+{
+  MetaKmsPlane *plane = crtc->bt2100.plane;
+  const MetaKmsBt2100Pipeline *pipeline =
+    meta_kms_plane_get_bt2100_pipeline (plane);
+  uint32_t plane_id = meta_kms_plane_get_id (plane);
+  gboolean tone_map = peaks[1] > 0.0f && peaks[0] > peaks[1];
+  gboolean ramp = size >= 2 && red &&
+                  !meta_color_transform_is_ramp_neutral (size, red, green, blue);
+  uint32_t lut3d_blob_id = 0;
+  gboolean added;
+  int i;
+
+  if (!tone_map && !ramp)
+    {
+      if (yuv != META_KMS_YUV_MATRIX_NONE)
+        return add_yuv_only_pipeline (crtc, req, plane, yuv, error);
+
+      if (!add_atomic_property (req, plane_id,
+                                pipeline->color_pipeline_prop_id, 0))
+        {
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                       "Can't take plane %u's color pipeline out", plane_id);
+          return FALSE;
+        }
+      return TRUE;
+    }
+
+  for (i = 0; i < pipeline->n_ops; i++)
+    {
+      const MetaKmsColorop *op = &pipeline->ops[i];
+      int n = (int) op->lut3d_size;
+      g_autofree float *lut = NULL;
+
+      if (op->role != META_KMS_COLOROP_ROLE_LUT3D)
+        continue;
+
+      lut = g_new (float, 3 * n * n * n);
+      meta_color_transform_get_hdr10_lut3d (n, crtc->bt2100.sdr_white,
+                                            peaks[0], peaks[1],
+                                            ramp ? size : 0,
+                                            red, green, blue, lut);
+      if (!create_lut3d_blob (fd, blobs, n, lut, &lut3d_blob_id, error))
+        return FALSE;
+    }
+
+  added = add_atomic_property (req, plane_id,
+                               pipeline->color_pipeline_prop_id,
+                               pipeline->color_pipeline);
+
+  for (i = 0; i < pipeline->n_ops && added; i++)
+    {
+      const MetaKmsColorop *op = &pipeline->ops[i];
+
+      switch (op->role)
+        {
+        case META_KMS_COLOROP_ROLE_YUV:
+          added = add_yuv_op (req, pipeline, yuv);
+          break;
+        case META_KMS_COLOROP_ROLE_LUT3D:
+          added = add_atomic_property (req, op->id, op->bypass_prop_id, 0) &&
+                  add_atomic_property (req, op->id, op->data_prop_id,
+                                       lut3d_blob_id);
+          break;
+        default:
+          added = add_atomic_property (req, op->id, op->bypass_prop_id, 1);
+          break;
+        }
+    }
+
+  if (!added)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
+                   "Adding plane %u's HDR10 pipeline to the commit failed",
+                   plane_id);
+      return FALSE;
+    }
+
+  return TRUE;
+}
+
 /* Without a BT.2100 view in the plane: the YCbCr conversion of a client
  * buffer scanned out (see meta_kms_crtc_add_plane_color()) */
 static gboolean
@@ -1834,55 +1979,57 @@ meta_kms_crtc_add_plane_color (MetaKmsCrtc        *crtc,
                                GArray             *blobs,
                                MetaKmsPlaneColor   color,
                                MetaKmsYuvMatrix    yuv,
+                               float               content_peak,
+                               float               display_peak,
                                gboolean           *added,
                                GError            **error)
 {
   MetaKmsPlane *plane = crtc->bt2100.plane;
   MetaKmsPlane *set_plane;
+  float peaks[2] = { 0.0f, 0.0f };
+  int size;
+  const uint16_t *ramp;
 
   *added = FALSE;
 
   if (!plane)
     return add_yuv_plane (crtc, req, yuv, added, error);
 
+  /* Only an HDR10 buffer is tone mapped by the plane */
+  if (color == META_KMS_PLANE_COLOR_SCANOUT_PQ)
+    {
+      peaks[0] = content_peak;
+      peaks[1] = display_peak;
+    }
+
   set_plane = crtc->pending.added ? crtc->pending.bt2100_plane :
                                     crtc->bt2100.programmed_plane;
   if (set_plane != plane ||
-      (color == crtc->bt2100.plane_color && yuv == crtc->bt2100.plane_yuv))
+      (color == crtc->bt2100.plane_color && yuv == crtc->bt2100.plane_yuv &&
+       peaks[0] == crtc->bt2100.plane_peaks[0] &&
+       peaks[1] == crtc->bt2100.plane_peaks[1]))
     return TRUE;
 
-  if (color == META_KMS_PLANE_COLOR_SCANOUT_PQ &&
-      yuv != META_KMS_YUV_MATRIX_NONE)
+  size = crtc->bt2100.ramp_size;
+  ramp = crtc->bt2100.ramp;
+  if (crtc->pending.added && crtc->pending.bt2100_plane)
     {
-      /* Past the conversion to PQ, but through its own */
-      if (!add_yuv_only_pipeline (crtc, req, plane, yuv, error))
-        return FALSE;
+      size = crtc->pending.ramp_size;
+      ramp = crtc->pending.ramp;
     }
-  else if (color == META_KMS_PLANE_COLOR_SCANOUT_PQ)
-    {
-      const MetaKmsBt2100Pipeline *pipeline =
-        meta_kms_plane_get_bt2100_pipeline (plane);
 
-      if (!add_atomic_property (req, meta_kms_plane_get_id (plane),
-                                pipeline->color_pipeline_prop_id, 0))
-        {
-          g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                       "Can't take plane %u's color pipeline out",
-                       meta_kms_plane_get_id (plane));
-          return FALSE;
-        }
+  if (color == META_KMS_PLANE_COLOR_SCANOUT_PQ)
+    {
+      /* Past the conversion to PQ, but through what compositing would do */
+      if (!add_hdr10_scanout_pipeline (crtc, fd, req, blobs, yuv, peaks, size,
+                                       ramp,
+                                       ramp ? ramp + size : NULL,
+                                       ramp ? ramp + 2 * size : NULL,
+                                       error))
+        return FALSE;
     }
   else
     {
-      int size = crtc->bt2100.ramp_size;
-      const uint16_t *ramp = crtc->bt2100.ramp;
-
-      if (crtc->pending.added && crtc->pending.bt2100_plane)
-        {
-          size = crtc->pending.ramp_size;
-          ramp = crtc->pending.ramp;
-        }
-
       if (!add_bt2100_in_plane (crtc, fd, req, blobs, size,
                                 ramp,
                                 ramp ? ramp + size : NULL,
@@ -1894,6 +2041,8 @@ meta_kms_crtc_add_plane_color (MetaKmsCrtc        *crtc,
   crtc->pending.plane_color_set = TRUE;
   crtc->pending.plane_color = color;
   crtc->pending.plane_yuv = yuv;
+  crtc->pending.plane_peaks[0] = peaks[0];
+  crtc->pending.plane_peaks[1] = peaks[1];
   *added = TRUE;
 
   return TRUE;

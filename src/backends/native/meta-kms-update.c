@@ -192,6 +192,17 @@ meta_kms_plane_assignment_set_color (MetaKmsPlaneAssignment *plane_assignment,
   plane_assignment->color = color;
 }
 
+/* A buffer in the PQ signal is tone mapped from @content_peak to
+ * @display_peak (cd/m², 0 for unknown), as it would be composited */
+void
+meta_kms_plane_assignment_set_pq_peaks (MetaKmsPlaneAssignment *plane_assignment,
+                                        float                   content_peak,
+                                        float                   display_peak)
+{
+  plane_assignment->content_peak = content_peak;
+  plane_assignment->display_peak = display_peak;
+}
+
 /* The buffer is YCbCr, converted to R'G'B' with @matrix by the plane */
 void
 meta_kms_plane_assignment_set_yuv_matrix (MetaKmsPlaneAssignment *plane_assignment,
