@@ -30,6 +30,8 @@ typedef struct _MetaDrmBufferPrivate
 {
   gboolean pq;
   MetaKmsYuvMatrix yuv_matrix;
+  gboolean has_scanout_src;
+  MetaFixed16Rectangle scanout_src;
 } MetaDrmBufferPrivate;
 
 G_DEFINE_ABSTRACT_TYPE_WITH_PRIVATE (MetaDrmBuffer, meta_drm_buffer,
@@ -80,6 +82,37 @@ meta_drm_buffer_get_yuv_matrix (MetaDrmBuffer *buffer)
   MetaDrmBufferPrivate *priv = meta_drm_buffer_get_instance_private (buffer);
 
   return priv->yuv_matrix;
+}
+
+/**
+ * meta_drm_buffer_set_scanout_src:
+ * @src_rect: the part of the buffer to show, in buffer pixels
+ *
+ * For a client buffer scanned out: the part of it the plane shows, scaled
+ * to the whole CRTC (a viewport's crop, a buffer of another size than the
+ * mode). Without one, the plane shows the mode's size from the top left.
+ */
+void
+meta_drm_buffer_set_scanout_src (MetaDrmBuffer              *buffer,
+                                 const MetaFixed16Rectangle *src_rect)
+{
+  MetaDrmBufferPrivate *priv = meta_drm_buffer_get_instance_private (buffer);
+
+  priv->has_scanout_src = src_rect != NULL;
+  if (src_rect)
+    priv->scanout_src = *src_rect;
+}
+
+gboolean
+meta_drm_buffer_get_scanout_src (MetaDrmBuffer        *buffer,
+                                 MetaFixed16Rectangle *src_rect)
+{
+  MetaDrmBufferPrivate *priv = meta_drm_buffer_get_instance_private (buffer);
+
+  if (priv->has_scanout_src)
+    *src_rect = priv->scanout_src;
+
+  return priv->has_scanout_src;
 }
 
 uint32_t

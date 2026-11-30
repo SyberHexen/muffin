@@ -2898,32 +2898,42 @@ scanout_destroyed (gpointer  data,
 }
 
 /*
- * Scanning out shows the buffer as-is, so any mapping the compositor would
- * normally apply must be an identity: no buffer transform, no viewport
- * cropping, and buffer pixels matching the mode exactly.
- *
- * A destination-only viewport is fine, and is what lets fractional scales
- * scan out at all: a wp_fractional_scale_v1 client renders a mode-sized buffer
- * and sets the destination to the logical size, so the buffer already is what
- * the mode wants. A client that only knows wl_output.scale renders for the
- * ceiled integer scale instead, and the size check below rejects it.
+ * The part of the buffer a scanout of @surface shows, in buffer pixels: the
+ * viewport's source rectangle (in surface coordinates, scaled by the buffer
+ * scale), or the whole buffer. The plane scales it to the CRTC, so the
+ * buffer's size need not be the mode's (a wp_fractional_scale_v1 client's
+ * mode-sized buffer, a video at its own size). FALSE for a transformed
+ * buffer, which the plane would have to rotate, or a rectangle outside the
+ * buffer.
  */
 gboolean
-meta_wayland_surface_can_scanout_untransformed (MetaWaylandSurface *surface,
-                                                int                 mode_width,
-                                                int                 mode_height)
+meta_wayland_surface_get_scanout_src_rect (MetaWaylandSurface *surface,
+                                           graphene_rect_t    *src_rect)
 {
+  int buffer_width = get_buffer_width (surface);
+  int buffer_height = get_buffer_height (surface);
+
   if (surface->buffer_transform != META_MONITOR_TRANSFORM_NORMAL)
     return FALSE;
 
-  if (surface->viewport.has_src_rect)
+  if (buffer_width <= 0 || buffer_height <= 0)
     return FALSE;
 
-  if (get_buffer_width (surface) != mode_width ||
-      get_buffer_height (surface) != mode_height)
-    return FALSE;
+  if (!surface->viewport.has_src_rect)
+    {
+      *src_rect = GRAPHENE_RECT_INIT (0, 0, buffer_width, buffer_height);
+      return TRUE;
+    }
 
-  return TRUE;
+  *src_rect = GRAPHENE_RECT_INIT (surface->viewport.src_rect.origin.x * surface->scale,
+                                  surface->viewport.src_rect.origin.y * surface->scale,
+                                  surface->viewport.src_rect.size.width * surface->scale,
+                                  surface->viewport.src_rect.size.height * surface->scale);
+
+  return src_rect->origin.x >= 0.0f && src_rect->origin.y >= 0.0f &&
+         src_rect->size.width > 0.0f && src_rect->size.height > 0.0f &&
+         src_rect->origin.x + src_rect->size.width <= buffer_width &&
+         src_rect->origin.y + src_rect->size.height <= buffer_height;
 }
 
 CoglScanout *
