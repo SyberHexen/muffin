@@ -301,10 +301,15 @@ meta_wayland_shell_surface_surface_apply_state (MetaWaylandSurfaceRole  *surface
 
   geometry_scale = meta_wayland_actor_surface_get_geometry_scale (actor_surface);
 
-  window->buffer_rect.width =
-    meta_wayland_surface_get_width (surface) * geometry_scale;
-  window->buffer_rect.height =
-    meta_wayland_surface_get_height (surface) * geometry_scale;
+  /* A frame Muffin draws sizes the window actor instead (see
+   * meta_window_wayland_move_resize_internal()) */
+  if (!window->frame)
+    {
+      window->buffer_rect.width =
+        meta_wayland_surface_get_width (surface) * geometry_scale;
+      window->buffer_rect.height =
+        meta_wayland_surface_get_height (surface) * geometry_scale;
+    }
 
   /* Queue calc_showing when buffer is newly attached - needed for window to become visible */
   if (pending->newly_attached)

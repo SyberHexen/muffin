@@ -604,13 +604,15 @@ meta_wayland_pointer_constraint_calculate_effective_region (MetaWaylandPointerCo
   if (constraint->region)
     cairo_region_intersect (region, constraint->region);
 
+  /* An Xwayland window's surface covers its frame, which the pointer isn't
+   * confined to; a frame Muffin draws for a Wayland window is around the
+   * surface, outside its region already */
   window = meta_wayland_surface_get_window (constraint->surface);
-  if (window && window->frame)
+  if (window && window->frame &&
+      meta_xwayland_is_xwayland_surface (constraint->surface))
     {
       MetaFrame *frame = window->frame;
       int actual_width, actual_height;
-
-      g_assert (meta_xwayland_is_xwayland_surface (constraint->surface));
 
       actual_width = window->buffer_rect.width - (frame->child_x +
                                                   frame->right_width);

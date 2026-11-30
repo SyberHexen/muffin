@@ -828,6 +828,11 @@ meta_window_actor_sync_actor_geometry (MetaWindowActor *self,
 
   meta_window_get_buffer_rect (priv->window, &window_rect);
 
+#ifdef HAVE_WAYLAND
+  if (META_IS_WINDOW_ACTOR_WAYLAND (self))
+    meta_window_actor_wayland_sync_surface_container (META_WINDOW_ACTOR_WAYLAND (self));
+#endif
+
   /* When running as a Wayland compositor we catch size changes when new
    * buffers are attached */
   if (META_IS_SURFACE_ACTOR_X11 (priv->surface))

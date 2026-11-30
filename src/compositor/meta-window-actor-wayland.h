@@ -42,4 +42,6 @@ void meta_window_actor_wayland_rebuild_surface_tree (MetaWindowActor *actor);
 
 ClutterActor * meta_window_actor_wayland_get_surface_container (MetaWindowActorWayland *self);
 
+void meta_window_actor_wayland_sync_surface_container (MetaWindowActorWayland *self);
+
 #endif /*META_WINDOW_ACTOR_WAYLAND_H */
