@@ -1642,6 +1642,15 @@ send_atomic_cursor_commit (MetaKmsImplSimple *impl_simple,
   if ((!ac->dirty && !ac->color_dirty) || ac->adev->disabled)
     return;
 
+  /* Nothing for a CRTC that is turned off (as after a suspend, when the
+   * driver resets the device's state): the commit that turns it on carries
+   * the waiting cursor and color state, with its page flip. Not every
+   * driver refuses a commit for a CRTC that is off (see -EINVAL below):
+   * NVIDIA takes it and drops the output LUT, so the CRTC, turned on with
+   * the LUT already set, never got its gamma again. */
+  if (!meta_kms_crtc_get_current_state (ac->crtc)->is_drm_mode_valid)
+    return;
+
   /* A page flip in flight, or waiting to be retried, would be refused
    * (EBUSY) behind this commit, and this one behind it: leave the cursor
    * state to the flip (atomic_page_flip()), or to the commit sent once it
