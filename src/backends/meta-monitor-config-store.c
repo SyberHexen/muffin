@@ -102,6 +102,14 @@
  *   </configuration>
  * </monitors>
  *
+ * The per-monitor output settings Muffin's release file format doesn't have
+ * (rgbrange, colorformat, colormode, hdrautoswitch, vrrmode, sdrwhitelevel,
+ * hdrpeakluminance) are kept out of the configuration file, in a file of the
+ * same format next to it (<name>-extra.xml), so that a release Muffin can
+ * still read the configuration file. Only configurations with such settings
+ * are written to it, and only the settings are read back from it: the
+ * configuration file decides the rest. Settings found in the configuration
+ * file itself (written by earlier versions) are read as well.
  */
 
 enum
@@ -126,6 +134,7 @@ struct _MetaMonitorConfigStore
   GCancellable *save_cancellable;
 
   GFile *user_file;
+  GFile *user_extra_file;
   GFile *custom_read_file;
   GFile *custom_write_file;
 };
@@ -196,6 +205,8 @@ typedef struct
   GList *current_disabled_monitor_specs;
 
   MetaMonitorsConfigFlag extra_config_flags;
+
+  GHashTable *configs;
 } ConfigParser;
 
 G_DEFINE_TYPE (MetaMonitorConfigStore, meta_monitor_config_store,
@@ -866,8 +877,7 @@ handle_end_element (GMarkupParseContext  *context,
             return;
           }
 
-        g_hash_table_replace (parser->config_store->configs,
-                              config->key, config);
+        g_hash_table_replace (parser->configs, config->key, config);
 
         parser->state = STATE_MONITORS;
         return;
@@ -1293,10 +1303,11 @@ static const GMarkupParser config_parser = {
 };
 
 static gboolean
-read_config_file (MetaMonitorConfigStore  *config_store,
-                  GFile                   *file,
-                  MetaMonitorsConfigFlag   extra_config_flags,
-                  GError                 **error)
+read_config_file_into (MetaMonitorConfigStore  *config_store,
+                       GFile                   *file,
+                       MetaMonitorsConfigFlag   extra_config_flags,
+                       GHashTable              *configs,
+                       GError                 **error)
 {
   char *buffer;
   gsize size;
@@ -1310,6 +1321,7 @@ read_config_file (MetaMonitorConfigStore  *config_store,
     .state = STATE_INITIAL,
     .config_store = config_store,
     .extra_config_flags = extra_config_flags,
+    .configs = configs,
   };
 
   parse_context = g_markup_parse_context_new (&config_parser,
@@ -1334,6 +1346,149 @@ read_config_file (MetaMonitorConfigStore  *config_store,
   g_free (buffer);
 
   return TRUE;
+}
+
+static gboolean
+read_config_file (MetaMonitorConfigStore  *config_store,
+                  GFile                   *file,
+                  MetaMonitorsConfigFlag   extra_config_flags,
+                  GError                 **error)
+{
+  return read_config_file_into (config_store, file, extra_config_flags,
+                                config_store->configs, error);
+}
+
+static MetaMonitorConfig *
+find_monitor_config (MetaMonitorsConfig *config,
+                     MetaMonitorSpec    *monitor_spec)
+{
+  GList *l;
+
+  for (l = config->logical_monitor_configs; l; l = l->next)
+    {
+      MetaLogicalMonitorConfig *logical_monitor_config = l->data;
+      GList *k;
+
+      for (k = logical_monitor_config->monitor_configs; k; k = k->next)
+        {
+          MetaMonitorConfig *monitor_config = k->data;
+
+          if (meta_monitor_spec_equals (monitor_config->monitor_spec,
+                                        monitor_spec))
+            return monitor_config;
+        }
+    }
+
+  return NULL;
+}
+
+static gboolean
+has_monitor_settings (MetaMonitorConfig *monitor_config)
+{
+  return (monitor_config->rgb_range > META_OUTPUT_RGB_RANGE_AUTO ||
+          monitor_config->color_format > META_OUTPUT_COLOR_FORMAT_AUTO ||
+          monitor_config->color_mode > META_OUTPUT_COLOR_MODE_DEFAULT ||
+          monitor_config->no_hdr_auto_switch ||
+          monitor_config->vrr_mode > META_OUTPUT_VRR_MODE_OFF ||
+          monitor_config->sdr_white_level ||
+          monitor_config->hdr_peak_luminance);
+}
+
+static gboolean
+config_has_monitor_settings (MetaMonitorsConfig *config)
+{
+  GList *l;
+
+  for (l = config->logical_monitor_configs; l; l = l->next)
+    {
+      MetaLogicalMonitorConfig *logical_monitor_config = l->data;
+      GList *k;
+
+      for (k = logical_monitor_config->monitor_configs; k; k = k->next)
+        {
+          if (has_monitor_settings (k->data))
+            return TRUE;
+        }
+    }
+
+  return FALSE;
+}
+
+static void
+copy_monitor_settings (MetaMonitorConfig *to,
+                       MetaMonitorConfig *from)
+{
+  to->rgb_range = from->rgb_range;
+  to->color_format = from->color_format;
+  to->color_mode = from->color_mode;
+  to->no_hdr_auto_switch = from->no_hdr_auto_switch;
+  to->vrr_mode = from->vrr_mode;
+  to->sdr_white_level = from->sdr_white_level;
+  to->hdr_peak_luminance = from->hdr_peak_luminance;
+}
+
+/*
+ * Takes the output settings of the user's configurations from the extra file.
+ * A configuration it has replaces the settings of the configuration file's
+ * one for the same monitors, monitor by monitor; the rest of the
+ * configuration file stays as it is.
+ */
+static void
+read_user_extra_file (MetaMonitorConfigStore *config_store)
+{
+  g_autoptr (GHashTable) extra_configs = NULL;
+  g_autoptr (GError) error = NULL;
+  GHashTableIter iter;
+  MetaMonitorsConfig *extra_config;
+
+  if (!g_file_query_exists (config_store->user_extra_file, NULL))
+    return;
+
+  extra_configs = g_hash_table_new_full (meta_monitors_config_key_hash,
+                                         meta_monitors_config_key_equal,
+                                         NULL,
+                                         g_object_unref);
+
+  if (!read_config_file_into (config_store,
+                              config_store->user_extra_file,
+                              META_MONITORS_CONFIG_FLAG_NONE,
+                              extra_configs,
+                              &error))
+    {
+      g_autofree char *path = g_file_get_path (config_store->user_extra_file);
+
+      g_warning ("Failed to read monitor settings file '%s': %s",
+                 path, error->message);
+      return;
+    }
+
+  g_hash_table_iter_init (&iter, extra_configs);
+  while (g_hash_table_iter_next (&iter, NULL, (gpointer *) &extra_config))
+    {
+      MetaMonitorsConfig *config;
+      GList *l;
+
+      config = g_hash_table_lookup (config_store->configs, extra_config->key);
+      if (!config || config->flags & META_MONITORS_CONFIG_FLAG_SYSTEM_CONFIG)
+        continue;
+
+      for (l = extra_config->logical_monitor_configs; l; l = l->next)
+        {
+          MetaLogicalMonitorConfig *logical_monitor_config = l->data;
+          GList *k;
+
+          for (k = logical_monitor_config->monitor_configs; k; k = k->next)
+            {
+              MetaMonitorConfig *extra_monitor_config = k->data;
+              MetaMonitorConfig *monitor_config;
+
+              monitor_config =
+                find_monitor_config (config, extra_monitor_config->monitor_spec);
+              if (monitor_config)
+                copy_monitor_settings (monitor_config, extra_monitor_config);
+            }
+        }
+    }
 }
 
 MetaMonitorsConfig *
@@ -1381,8 +1536,9 @@ append_monitor_spec (GString         *buffer,
 }
 
 static void
-append_monitors (GString *buffer,
-                 GList   *monitor_configs)
+append_monitors (GString  *buffer,
+                 GList    *monitor_configs,
+                 gboolean  with_settings)
 {
   GList *l;
 
@@ -1408,6 +1564,11 @@ append_monitors (GString *buffer,
       g_string_append (buffer, "        </mode>\n");
       if (monitor_config->enable_underscanning)
         g_string_append (buffer, "        <underscanning>yes</underscanning>\n");
+      if (!with_settings)
+        {
+          g_string_append (buffer, "      </monitor>\n");
+          continue;
+        }
       if (monitor_config->rgb_range > META_OUTPUT_RGB_RANGE_AUTO &&
           monitor_config->rgb_range < G_N_ELEMENTS (rgb_range_names))
         g_string_append_printf (buffer, "        <rgbrange>%s</rgbrange>\n",
@@ -1491,7 +1652,8 @@ append_transform (GString             *buffer,
 static void
 append_logical_monitor_xml (GString                  *buffer,
                             MetaMonitorsConfig       *config,
-                            MetaLogicalMonitorConfig *logical_monitor_config)
+                            MetaLogicalMonitorConfig *logical_monitor_config,
+                            gboolean                  with_settings)
 {
   char scale_str[G_ASCII_DTOSTR_BUF_SIZE];
 
@@ -1510,13 +1672,28 @@ append_logical_monitor_xml (GString                  *buffer,
   if (logical_monitor_config->is_presentation)
     g_string_append (buffer, "      <presentation>yes</presentation>\n");
   append_transform (buffer, logical_monitor_config->transform);
-  append_monitors (buffer, logical_monitor_config->monitor_configs);
+  append_monitors (buffer, logical_monitor_config->monitor_configs,
+                   with_settings);
   g_string_append (buffer, "    </logicalmonitor>\n");
 }
 
-static GString *
-generate_config_xml (MetaMonitorConfigStore *config_store)
+typedef enum _ConfigXmlContent
 {
+  /* Everything in one file (the test suite's custom files) */
+  CONFIG_XML_ALL,
+  /* The configuration file: what a release Muffin reads */
+  CONFIG_XML_STANDARD,
+  /* The extra file: the configurations with output settings */
+  CONFIG_XML_SETTINGS,
+} ConfigXmlContent;
+
+/* Returns NULL for CONFIG_XML_SETTINGS when no configuration has settings */
+static GString *
+generate_config_xml (MetaMonitorConfigStore *config_store,
+                     ConfigXmlContent        content)
+{
+  gboolean with_settings = content != CONFIG_XML_STANDARD;
+  gboolean empty = TRUE;
   GString *buffer;
   GHashTableIter iter;
   MetaMonitorsConfig *config;
@@ -1533,6 +1710,11 @@ generate_config_xml (MetaMonitorConfigStore *config_store)
       if (config->flags & META_MONITORS_CONFIG_FLAG_SYSTEM_CONFIG)
         continue;
 
+      if (content == CONFIG_XML_SETTINGS &&
+          !config_has_monitor_settings (config))
+        continue;
+
+      empty = FALSE;
       g_string_append (buffer, "  <configuration>\n");
 
       if (config->flags & META_MONITORS_CONFIG_FLAG_MIGRATED)
@@ -1542,7 +1724,8 @@ generate_config_xml (MetaMonitorConfigStore *config_store)
         {
           MetaLogicalMonitorConfig *logical_monitor_config = l->data;
 
-          append_logical_monitor_xml (buffer, config, logical_monitor_config);
+          append_logical_monitor_xml (buffer, config, logical_monitor_config,
+                                      with_settings);
         }
 
       if (config->disabled_monitor_specs)
@@ -1562,6 +1745,12 @@ generate_config_xml (MetaMonitorConfigStore *config_store)
 
   g_string_append (buffer, "</monitors>\n");
 
+  if (content == CONFIG_XML_SETTINGS && empty)
+    {
+      g_string_free (buffer, TRUE);
+      return NULL;
+    }
+
   return buffer;
 }
 
@@ -1569,7 +1758,47 @@ typedef struct _SaveData
 {
   MetaMonitorConfigStore *config_store;
   GString *buffer;
+  /* The extra file's content once the configuration file is saved; NULL to
+   * remove it */
+  GString *extra_buffer;
+  gboolean extra_pending;
+  GCancellable *cancellable;
 } SaveData;
+
+static void
+save_data_free (SaveData *data)
+{
+  g_clear_object (&data->config_store);
+  g_clear_object (&data->cancellable);
+  if (data->buffer)
+    g_string_free (data->buffer, TRUE);
+  if (data->extra_buffer)
+    g_string_free (data->extra_buffer, TRUE);
+  g_free (data);
+}
+
+static void saved_cb (GObject      *object,
+                      GAsyncResult *result,
+                      gpointer      user_data);
+
+static void
+extra_deleted_cb (GObject      *object,
+                  GAsyncResult *result,
+                  gpointer      user_data)
+{
+  SaveData *data = user_data;
+  g_autoptr (GError) error = NULL;
+
+  if (!g_file_delete_finish (G_FILE (object), result, &error) &&
+      !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND) &&
+      !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    g_warning ("Removing monitor settings file failed: %s", error->message);
+
+  if (data->config_store->save_cancellable == data->cancellable)
+    g_clear_object (&data->config_store->save_cancellable);
+
+  save_data_free (data);
+}
 
 static void
 saved_cb (GObject      *object,
@@ -1577,6 +1806,7 @@ saved_cb (GObject      *object,
           gpointer      user_data)
 {
   SaveData *data = user_data;
+  MetaMonitorConfigStore *config_store = data->config_store;
   GError *error = NULL;
 
   if (!g_file_replace_contents_finish (G_FILE (object), result, NULL, &error))
@@ -1584,19 +1814,71 @@ saved_cb (GObject      *object,
       if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
         {
           g_warning ("Saving monitor configuration failed: %s\n", error->message);
-          g_clear_object (&data->config_store->save_cancellable);
+          if (config_store->save_cancellable == data->cancellable)
+            g_clear_object (&config_store->save_cancellable);
         }
 
       g_error_free (error);
     }
-  else
+  else if (data->extra_pending && !g_cancellable_is_cancelled (data->cancellable))
     {
-      g_clear_object (&data->config_store->save_cancellable);
+      /* The extra file goes after the configuration file, under the same
+       * cancellable, so a newer save replaces both */
+      data->extra_pending = FALSE;
+      g_string_free (data->buffer, TRUE);
+      data->buffer = NULL;
+
+      if (data->extra_buffer)
+        g_file_replace_contents_async (config_store->user_extra_file,
+                                       data->extra_buffer->str,
+                                       data->extra_buffer->len,
+                                       NULL,
+                                       FALSE,
+                                       G_FILE_CREATE_REPLACE_DESTINATION,
+                                       data->cancellable,
+                                       saved_cb, data);
+      else
+        g_file_delete_async (config_store->user_extra_file,
+                             G_PRIORITY_DEFAULT,
+                             data->cancellable,
+                             extra_deleted_cb, data);
+      return;
+    }
+  else if (config_store->save_cancellable == data->cancellable)
+    {
+      g_clear_object (&config_store->save_cancellable);
     }
 
-  g_clear_object (&data->config_store);
-  g_string_free (data->buffer, TRUE);
-  g_free (data);
+  save_data_free (data);
+}
+
+static void
+save_extra_file_sync (MetaMonitorConfigStore *config_store)
+{
+  g_autoptr (GError) error = NULL;
+  GString *buffer;
+
+  buffer = generate_config_xml (config_store, CONFIG_XML_SETTINGS);
+  if (!buffer)
+    {
+      if (!g_file_delete (config_store->user_extra_file, NULL, &error) &&
+          !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))
+        g_warning ("Removing monitor settings file failed: %s",
+                   error->message);
+      return;
+    }
+
+  if (!g_file_replace_contents (config_store->user_extra_file,
+                                buffer->str, buffer->len,
+                                NULL,
+                                FALSE,
+                                G_FILE_CREATE_REPLACE_DESTINATION,
+                                NULL,
+                                NULL,
+                                &error))
+    g_warning ("Saving monitor settings failed: %s", error->message);
+
+  g_string_free (buffer, TRUE);
 }
 
 static void
@@ -1611,7 +1893,9 @@ meta_monitor_config_store_save_sync (MetaMonitorConfigStore *config_store)
   else
     file = config_store->user_file;
 
-  buffer = generate_config_xml (config_store);
+  buffer = generate_config_xml (config_store,
+                                config_store->custom_write_file ?
+                                CONFIG_XML_ALL : CONFIG_XML_STANDARD);
 
   if (!g_file_replace_contents (file,
                                 buffer->str, buffer->len,
@@ -1625,6 +1909,10 @@ meta_monitor_config_store_save_sync (MetaMonitorConfigStore *config_store)
       g_warning ("Saving monitor configuration failed: %s\n",
                  error->message);
       g_error_free (error);
+    }
+  else if (!config_store->custom_write_file)
+    {
+      save_extra_file_sync (config_store);
     }
 
   g_string_free (buffer, TRUE);
@@ -1655,12 +1943,15 @@ meta_monitor_config_store_save (MetaMonitorConfigStore *config_store)
 
   config_store->save_cancellable = g_cancellable_new ();
 
-  buffer = generate_config_xml (config_store);
+  buffer = generate_config_xml (config_store, CONFIG_XML_STANDARD);
 
   data = g_new0 (SaveData, 1);
   *data = (SaveData) {
     .config_store = g_object_ref (config_store),
-    .buffer = buffer
+    .buffer = buffer,
+    .extra_buffer = generate_config_xml (config_store, CONFIG_XML_SETTINGS),
+    .extra_pending = TRUE,
+    .cancellable = g_object_ref (config_store->save_cancellable),
   };
 
   g_file_replace_contents_async (config_store->user_file,
@@ -1776,6 +2067,23 @@ meta_monitor_config_store_get_monitor_manager (MetaMonitorConfigStore *config_st
   return config_store->monitor_manager;
 }
 
+/* <name>.xml -> <name>-extra.xml */
+static GFile *
+new_extra_file (const char *user_file_path)
+{
+  g_autofree char *base = NULL;
+  g_autofree char *path = NULL;
+
+  if (g_str_has_suffix (user_file_path, ".xml"))
+    base = g_strndup (user_file_path, strlen (user_file_path) - strlen (".xml"));
+  else
+    base = g_strdup (user_file_path);
+
+  path = g_strconcat (base, "-extra.xml", NULL);
+
+  return g_file_new_for_path (path);
+}
+
 MetaMonitorConfigStore *
 meta_monitor_config_store_new (MetaMonitorManager *monitor_manager)
 {
@@ -1830,6 +2138,7 @@ meta_monitor_config_store_constructed (GObject *object)
                       NULL);
 
   config_store->user_file = g_file_new_for_path (user_file_path);
+  config_store->user_extra_file = new_extra_file (user_file_path);
 
   if (g_file_test (user_file_path, G_FILE_TEST_EXISTS))
     {
@@ -1856,6 +2165,8 @@ meta_monitor_config_store_constructed (GObject *object)
               g_error_free (error);
             }
         }
+
+      read_user_extra_file (config_store);
     }
 
   g_free (user_file_path);
@@ -1879,6 +2190,7 @@ meta_monitor_config_store_dispose (GObject *object)
   g_clear_pointer (&config_store->configs, g_hash_table_destroy);
 
   g_clear_object (&config_store->user_file);
+  g_clear_object (&config_store->user_extra_file);
   g_clear_object (&config_store->custom_read_file);
   g_clear_object (&config_store->custom_write_file);
 
