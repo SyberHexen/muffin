@@ -26,7 +26,10 @@ struct _MetaSurfaceActorClass
                                   int x, int y, int width, int height);
   void     (* pre_paint)         (MetaSurfaceActor *actor);
   gboolean (* is_opaque)         (MetaSurfaceActor *actor);
+  void     (* prepare_texture)   (MetaSurfaceActor *actor);
 };
+
+void meta_surface_actor_prepare_texture (MetaSurfaceActor *self);
 
 cairo_surface_t *meta_surface_actor_get_image (MetaSurfaceActor      *self,
                                                cairo_rectangle_int_t *clip);
