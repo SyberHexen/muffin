@@ -2599,6 +2599,17 @@ meta_onscreen_native_get_crtc (CoglOnscreen *onscreen)
   return onscreen_native->crtc;
 }
 
+/* An output driven by a secondary GPU shows a copy of the primary GPU's
+ * frame; a client buffer can't be flipped there. */
+gboolean
+meta_onscreen_native_supports_direct_scanout (CoglOnscreen *onscreen)
+{
+  CoglOnscreenEGL *onscreen_egl = onscreen->winsys;
+  MetaOnscreenNative *onscreen_native = onscreen_egl->platform;
+
+  return !onscreen_native->secondary_gpu_state;
+}
+
 #define LOG_SCANOUT_REJECT(onscreen_native, ...)                          \
   G_STMT_START                                                            \
     {                                                                     \
