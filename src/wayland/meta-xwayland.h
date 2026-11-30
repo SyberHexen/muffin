@@ -61,6 +61,9 @@ meta_xwayland_get_effective_scale (void);
 int
 meta_xwayland_get_x11_ui_scaling_factor (void);
 
+gboolean
+meta_xwayland_x11_clients_know_scale (int scale);
+
 void
 meta_xwayland_handle_xwayland_grab (MetaWindow *window,
                                     gboolean    allow);
