@@ -74,4 +74,10 @@ void meta_drm_buffer_set_scanout_src (MetaDrmBuffer              *buffer,
 gboolean meta_drm_buffer_get_scanout_src (MetaDrmBuffer        *buffer,
                                           MetaFixed16Rectangle *src_rect);
 
+void meta_drm_buffer_set_scanout_dst (MetaDrmBuffer              *buffer,
+                                      const MetaFixed16Rectangle *dst_rect);
+
+gboolean meta_drm_buffer_get_scanout_dst (MetaDrmBuffer        *buffer,
+                                          MetaFixed16Rectangle *dst_rect);
+
 #endif /* META_DRM_BUFFER_H */

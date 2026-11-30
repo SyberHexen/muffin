@@ -44,6 +44,7 @@ MetaKmsPlaneAssignment * meta_crtc_kms_assign_primary_plane (MetaCrtc      *crtc
 MetaKmsPlaneAssignment * meta_crtc_kms_assign_primary_plane_scaled (MetaCrtc                   *crtc,
                                                                      uint32_t                    fb_id,
                                                                      const MetaFixed16Rectangle *src_rect,
+                                                                     const MetaFixed16Rectangle *dst_rect,
                                                                      MetaKmsUpdate              *kms_update);
 
 void meta_crtc_kms_set_mode (MetaCrtc      *crtc,
