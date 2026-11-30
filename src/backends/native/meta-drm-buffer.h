@@ -55,6 +55,11 @@ void meta_drm_buffer_set_yuv_matrix (MetaDrmBuffer    *buffer,
 
 MetaKmsYuvMatrix meta_drm_buffer_get_yuv_matrix (MetaDrmBuffer *buffer);
 
+void meta_drm_buffer_set_bt1886 (MetaDrmBuffer *buffer,
+                                 gboolean       bt1886);
+
+gboolean meta_drm_buffer_is_bt1886 (MetaDrmBuffer *buffer);
+
 void meta_drm_buffer_set_pq_peaks (MetaDrmBuffer *buffer,
                                    float          content_peak,
                                    float          display_peak);

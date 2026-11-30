@@ -2644,6 +2644,7 @@ add_plane_assignment (AtomicCommit            *commit,
                                           plane_assignment->yuv_matrix,
                                           plane_assignment->content_peak,
                                           plane_assignment->display_peak,
+                                          plane_assignment->bt1886,
                                           &color_added, error))
         return FALSE;
 

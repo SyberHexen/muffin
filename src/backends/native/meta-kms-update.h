@@ -114,6 +114,9 @@ void meta_kms_plane_assignment_set_color (MetaKmsPlaneAssignment *plane_assignme
 void meta_kms_plane_assignment_set_yuv_matrix (MetaKmsPlaneAssignment *plane_assignment,
                                                MetaKmsYuvMatrix        matrix);
 
+void meta_kms_plane_assignment_set_bt1886 (MetaKmsPlaneAssignment *plane_assignment,
+                                           gboolean                bt1886);
+
 void meta_kms_plane_assignment_set_pq_peaks (MetaKmsPlaneAssignment *plane_assignment,
                                              float                   content_peak,
                                              float                   display_peak);

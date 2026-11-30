@@ -62,6 +62,7 @@ typedef struct _MetaKmsPlaneAssignment
   MetaKmsYuvMatrix yuv_matrix;
   float content_peak;             /* a PQ buffer's tone mapping, cd/m² */
   float display_peak;
+  gboolean bt1886;                /* a BT.1886 buffer (see meta_drm_buffer_set_bt1886()) */
 
   /* Cursor planes pass a GEM handle as fb_id; a framebuffer made from it
    * (for atomic commits) needs the buffer's layout. 0 if unknown. */

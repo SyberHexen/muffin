@@ -369,6 +369,16 @@ meta_wayland_color_description_is_hdr10 (MetaWaylandColorDescription *descriptio
          description->primaries == WP_COLOR_MANAGER_V1_PRIMARIES_BT2020;
 }
 
+/* Whether @description is BT.1886 video in BT.709 primaries: what it needs
+ * compositing is only its decoding (a 2.4 power) */
+gboolean
+meta_wayland_color_description_is_bt1886 (MetaWaylandColorDescription *description)
+{
+  return description &&
+         description->tf == WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886 &&
+         description->primaries == WP_COLOR_MANAGER_V1_PRIMARIES_SRGB;
+}
+
 /* What an output expects, from the color mode of its main output */
 #define MAX_HDR_OUTPUT_DESCRIPTIONS 8
 
