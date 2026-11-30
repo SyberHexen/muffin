@@ -661,6 +661,7 @@ parse_bt2100_colorop (MetaKmsImplDevice  *impl_device,
         }
       break;
     case META_KMS_COLOROP_ROLE_BYPASS:
+    case META_KMS_COLOROP_ROLE_YUV:     /* taken ahead of the decode, never next */
       break;
     }
 
