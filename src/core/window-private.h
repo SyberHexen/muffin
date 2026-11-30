@@ -364,6 +364,9 @@ struct _MetaWindow
 
   /* MWM hints about features of window */
   guint mwm_decorated : 1;
+
+  /* Whether a Wayland client has Muffin draw its window's frame */
+  guint wayland_server_decorated : 1;
   guint mwm_border_only : 1;
   guint mwm_has_close_func : 1;
   guint mwm_has_minimize_func : 1;

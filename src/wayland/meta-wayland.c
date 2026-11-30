@@ -43,6 +43,7 @@
 #include "wayland/meta-wayland-tearing-control.h"
 #include "wayland/meta-wayland-xwayland-shell.h"
 #include "wayland/meta-wayland-data-device.h"
+#include "wayland/meta-wayland-decoration.h"
 #include "wayland/meta-wayland-dma-buf.h"
 #include "wayland/meta-wayland-drm.h"
 #include "wayland/meta-wayland-egl-stream.h"
@@ -634,6 +635,7 @@ meta_wayland_compositor_setup (MetaWaylandCompositor *wayland_compositor)
   meta_wayland_idle_inhibit_init (compositor);
   meta_wayland_init_xdg_wm_dialog (compositor);
   meta_wayland_xdg_toplevel_tag_init (compositor);
+  meta_wayland_decoration_init (compositor);
   meta_wayland_xdg_toplevel_icon_init (compositor);
   meta_wayland_xapp_shell_init (compositor);
   meta_wayland_init_cursor_shape (compositor);
