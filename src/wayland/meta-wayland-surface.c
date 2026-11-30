@@ -528,6 +528,8 @@ meta_wayland_surface_state_set_default (MetaWaylandSurfaceState *state)
   state->has_target_time = FALSE;
   state->target_time_us = 0;
 
+  state->xwayland_serial = 0;
+
   state->has_new_tearing_hint = FALSE;
   state->tearing_async = FALSE;
 
@@ -624,6 +626,9 @@ meta_wayland_surface_state_merge_into (MetaWaylandSurfaceState *from,
       to->has_target_time = TRUE;
       to->target_time_us = from->target_time_us;
     }
+
+  if (from->xwayland_serial)
+    to->xwayland_serial = from->xwayland_serial;
 
   if (from->has_new_tearing_hint)
     {
@@ -1045,6 +1050,12 @@ cleanup:
       subsurface = META_WAYLAND_SUBSURFACE (subsurface_surface->role);
       meta_wayland_subsurface_parent_state_applied (subsurface);
     }
+
+  /* Associated with its X11 window once it has this commit's content (a
+   * window with a surface without a buffer has no shape), and before that
+   * content's damage goes to the window */
+  if (state->xwayland_serial && !surface->xwayland_serial)
+    meta_xwayland_surface_serial_committed (surface, state->xwayland_serial);
 
   if (had_damage)
     {

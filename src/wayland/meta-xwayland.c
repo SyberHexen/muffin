@@ -124,6 +124,148 @@ meta_xwayland_handle_wl_surface_id (MetaWindow *window,
 }
 
 gboolean
+meta_xwayland_is_xwayland_client (const struct wl_client *client)
+{
+  MetaWaylandCompositor *compositor = meta_wayland_compositor_get_default ();
+
+  return client && client == compositor->xwayland_manager.client;
+}
+
+static void
+ensure_serial_tables (MetaXWaylandManager *manager)
+{
+  if (manager->serial_surfaces)
+    return;
+
+  manager->serial_surfaces = g_hash_table_new_full (g_int64_hash,
+                                                    g_int64_equal,
+                                                    g_free, NULL);
+  manager->serial_windows = g_hash_table_new_full (g_int64_hash,
+                                                   g_int64_equal,
+                                                   g_free, NULL);
+}
+
+static void
+on_serial_surface_destroyed (MetaWaylandSurface *surface,
+                             gpointer            user_data)
+{
+  MetaWaylandCompositor *compositor = meta_wayland_compositor_get_default ();
+  MetaXWaylandManager *manager = &compositor->xwayland_manager;
+
+  g_hash_table_remove (manager->serial_surfaces, &surface->xwayland_serial);
+}
+
+static void
+on_serial_window_unmanaged (MetaWindow *window,
+                            gpointer    user_data)
+{
+  MetaWaylandCompositor *compositor = meta_wayland_compositor_get_default ();
+  MetaXWaylandManager *manager = &compositor->xwayland_manager;
+  uint64_t *serial = user_data;
+
+  g_signal_handlers_disconnect_by_func (window, on_serial_window_unmanaged,
+                                        user_data);
+  g_hash_table_remove (manager->serial_windows, serial);
+}
+
+/* Associates @window and @surface, which both had @serial, and forgets
+ * them as waiting */
+static void
+associate_by_serial (MetaXWaylandManager *manager,
+                     MetaWindow          *window,
+                     MetaWaylandSurface  *surface,
+                     uint64_t             serial)
+{
+  g_signal_handlers_disconnect_by_func (surface, on_serial_surface_destroyed,
+                                        NULL);
+  g_hash_table_remove (manager->serial_surfaces, &serial);
+
+  if (g_hash_table_lookup (manager->serial_windows, &serial) == window)
+    {
+      gpointer key = NULL;
+
+      g_hash_table_lookup_extended (manager->serial_windows, &serial,
+                                    &key, NULL);
+      g_signal_handlers_disconnect_by_func (window, on_serial_window_unmanaged,
+                                            key);
+      g_hash_table_remove (manager->serial_windows, &serial);
+    }
+
+  meta_xwayland_associate_window_with_surface (window, surface);
+}
+
+/**
+ * meta_xwayland_handle_wl_surface_serial:
+ *
+ * The X11 window @window was given @serial (WL_SURFACE_SERIAL): associates
+ * it with the surface that committed it (xwayland_shell_v1), now or once it
+ * does.
+ */
+void
+meta_xwayland_handle_wl_surface_serial (MetaWindow *window,
+                                        uint64_t    serial)
+{
+  MetaWaylandCompositor *compositor = meta_wayland_compositor_get_default ();
+  MetaXWaylandManager *manager = &compositor->xwayland_manager;
+  MetaWaylandSurface *surface;
+  uint64_t *key;
+
+  if (serial == 0)
+    return;
+
+  ensure_serial_tables (manager);
+
+  surface = g_hash_table_lookup (manager->serial_surfaces, &serial);
+  if (surface)
+    {
+      associate_by_serial (manager, window, surface, serial);
+      return;
+    }
+
+  /* A serial already waiting keeps its window: inserting it again would
+   * free the new key, which the unmanaged handler below holds */
+  if (g_hash_table_contains (manager->serial_windows, &serial))
+    return;
+
+  key = g_memdup2 (&serial, sizeof (serial));
+  g_hash_table_insert (manager->serial_windows, key, window);
+  g_signal_connect (window, "unmanaged",
+                    G_CALLBACK (on_serial_window_unmanaged), key);
+}
+
+/**
+ * meta_xwayland_surface_serial_committed:
+ *
+ * Xwayland committed @serial on @surface (xwayland_surface_v1.set_serial):
+ * associates it with the X11 window given the same serial, now or once it
+ * is.
+ */
+void
+meta_xwayland_surface_serial_committed (MetaWaylandSurface *surface,
+                                        uint64_t            serial)
+{
+  MetaWaylandCompositor *compositor = meta_wayland_compositor_get_default ();
+  MetaXWaylandManager *manager = &compositor->xwayland_manager;
+  MetaWindow *window;
+
+  ensure_serial_tables (manager);
+
+  surface->xwayland_serial = serial;
+
+  window = g_hash_table_lookup (manager->serial_windows, &serial);
+  if (window)
+    {
+      associate_by_serial (manager, window, surface, serial);
+      return;
+    }
+
+  g_hash_table_insert (manager->serial_surfaces,
+                       g_memdup2 (&serial, sizeof (serial)), surface);
+  g_signal_connect (surface, "destroy",
+                    G_CALLBACK (on_serial_surface_destroyed), NULL);
+}
+
+gboolean
 meta_xwayland_is_xwayland_surface (MetaWaylandSurface *surface)
 {
   MetaWaylandCompositor *compositor = meta_wayland_compositor_get_default ();

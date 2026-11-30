@@ -41,6 +41,7 @@
 #include "wayland/meta-wayland-fifo.h"
 #include "wayland/meta-wayland-presentation-time.h"
 #include "wayland/meta-wayland-tearing-control.h"
+#include "wayland/meta-wayland-xwayland-shell.h"
 #include "wayland/meta-wayland-data-device.h"
 #include "wayland/meta-wayland-dma-buf.h"
 #include "wayland/meta-wayland-drm.h"
@@ -534,9 +535,11 @@ meta_wayland_global_filter (const struct wl_client *client,
       return im != NULL && client == im;
     }
 
-  /* Keyboard grabbing protocol is for Xwayland only */
+  /* Keyboard grabbing and window association protocols are for Xwayland
+   * only */
   if (client != xwayland_manager->client)
-    return (iface != &zwp_xwayland_keyboard_grab_manager_v1_interface);
+    return (iface != &zwp_xwayland_keyboard_grab_manager_v1_interface &&
+            !meta_wayland_is_xwayland_shell_global (global));
 
   /* All others are visible to all clients */
   return true;
@@ -643,6 +646,7 @@ meta_wayland_compositor_setup (MetaWaylandCompositor *wayland_compositor)
   meta_wayland_xapp_shell_init (compositor);
   meta_wayland_init_cursor_shape (compositor);
   meta_wayland_init_system_bell (compositor);
+  meta_wayland_init_xwayland_shell (compositor);
 
   /* The global filter restricts the Xwayland-grab protocol to Xwayland and the
    * input-method / virtual-keyboard protocols to the launched fcitx, so it is
