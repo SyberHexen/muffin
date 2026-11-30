@@ -1417,18 +1417,23 @@ void
 meta_window_wayland_set_server_decorated (MetaWindow *window,
                                           gboolean    server_decorated)
 {
-  if (server_decorated == (window->frame != NULL))
+  gboolean old_decorated = window->decorated;
+
+  if (window->wayland_server_decorated == !!server_decorated)
     return;
 
-  if (server_decorated)
-    {
-      window->decorated = TRUE;
-      meta_window_ensure_frame (window);
-    }
+  window->wayland_server_decorated = !!server_decorated;
+
+  /* The window type may still rule the frame out, as for X11 windows */
+  meta_window_recalc_features (window);
+
+  if (window->decorated)
+    meta_window_ensure_frame (window);
   else
-    {
-      meta_window_destroy_frame (window);
-    }
+    meta_window_destroy_frame (window);
+
+  if (old_decorated != window->decorated)
+    g_object_notify (G_OBJECT (window), "decorated");
 }
 
 /**
@@ -1443,6 +1448,22 @@ meta_window_wayland_get_frame_borders (MetaWindow       *window,
                                        MetaFrameBorders *borders)
 {
   *borders = META_WINDOW_WAYLAND (window)->frame_borders;
+}
+
+/**
+ * meta_window_wayland_refresh_configuration:
+ *
+ * Sends the client its last configuration again, so a state that takes
+ * effect with the next configure (a decoration mode) reaches it. A window
+ * not configured yet gets it with its first configure.
+ */
+void
+meta_window_wayland_refresh_configuration (MetaWindow *window)
+{
+  MetaWindowWayland *wl_window = META_WINDOW_WAYLAND (window);
+
+  if (wl_window->has_last_sent_configuration)
+    surface_state_changed (window);
 }
 
 void
