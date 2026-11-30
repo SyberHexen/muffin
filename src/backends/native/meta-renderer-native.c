@@ -1527,10 +1527,15 @@ meta_onscreen_native_flip_crtc (CoglOnscreen     *onscreen,
        * pipeline as the view would, or past it if it already is the
        * output's PQ signal */
       if (onscreen_native->next_fb_is_scanout && gpu_kms == render_gpu)
-        meta_kms_plane_assignment_set_color (
-          plane_assignment,
-          meta_drm_buffer_is_pq (onscreen_native->gbm.next_fb) ?
-          META_KMS_PLANE_COLOR_SCANOUT_PQ : META_KMS_PLANE_COLOR_SCANOUT);
+        {
+          meta_kms_plane_assignment_set_color (
+            plane_assignment,
+            meta_drm_buffer_is_pq (onscreen_native->gbm.next_fb) ?
+            META_KMS_PLANE_COLOR_SCANOUT_PQ : META_KMS_PLANE_COLOR_SCANOUT);
+          meta_kms_plane_assignment_set_yuv_matrix (
+            plane_assignment,
+            meta_drm_buffer_get_yuv_matrix (onscreen_native->gbm.next_fb));
+        }
       meta_crtc_kms_page_flip (crtc,
                                &page_flip_feedback,
                                g_object_ref (view),

@@ -192,6 +192,14 @@ meta_kms_plane_assignment_set_color (MetaKmsPlaneAssignment *plane_assignment,
   plane_assignment->color = color;
 }
 
+/* The buffer is YCbCr, converted to R'G'B' with @matrix by the plane */
+void
+meta_kms_plane_assignment_set_yuv_matrix (MetaKmsPlaneAssignment *plane_assignment,
+                                          MetaKmsYuvMatrix        matrix)
+{
+  plane_assignment->yuv_matrix = matrix;
+}
+
 MetaKmsPlaneAssignment *
 meta_kms_update_unassign_plane (MetaKmsUpdate *update,
                                 MetaKmsCrtc   *crtc,

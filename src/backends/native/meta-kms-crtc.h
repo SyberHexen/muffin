@@ -154,6 +154,7 @@ gboolean meta_kms_crtc_add_plane_color (MetaKmsCrtc        *crtc,
                                         drmModeAtomicReq   *req,
                                         GArray             *blobs,
                                         MetaKmsPlaneColor   color,
+                                        MetaKmsYuvMatrix    yuv,
                                         gboolean           *added,
                                         GError            **error);
 
