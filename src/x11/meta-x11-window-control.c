@@ -35,48 +35,23 @@
 #include "x11/window-x11-private.h"
 #include "x11/window-x11.h"
 
-static MetaWindow *
-window_from_frame (MetaX11Display *x11_display,
-                   Window          frame_xwindow)
-{
-  MetaWindow *window;
-
-  window = meta_x11_display_lookup_x_window (x11_display, frame_xwindow);
-  if (!window || !window->frame)
-    {
-      meta_bug ("No such frame window 0x%lx!\n", frame_xwindow);
-      return NULL;
-    }
-
-  return window;
-}
-
 void
-meta_x11_wm_queue_frame_resize (MetaX11Display *x11_display,
-                                Window          frame_xwindow)
+meta_x11_wm_queue_frame_resize (MetaWindow *window)
 {
-  MetaWindow *window = window_from_frame (x11_display, frame_xwindow);
-
   meta_window_queue (window, META_QUEUE_MOVE_RESIZE);
   meta_window_frame_size_changed (window);
 }
 
 void
-meta_x11_wm_user_lower_and_unfocus (MetaX11Display *x11_display,
-                                    Window          frame_xwindow,
+meta_x11_wm_user_lower_and_unfocus (MetaWindow     *window,
                                     uint32_t        timestamp)
 {
-  MetaWindow *window = window_from_frame (x11_display, frame_xwindow);
-
   meta_window_lower_with_transients (window, timestamp);
 }
 
 void
-meta_x11_wm_toggle_maximize_vertically (MetaX11Display *x11_display,
-                                        Window          frame_xwindow)
+meta_x11_wm_toggle_maximize_vertically (MetaWindow *window)
 {
-  MetaWindow *window = window_from_frame (x11_display, frame_xwindow);
-
   if (meta_prefs_get_raise_on_click ())
     meta_window_raise (window);
 
@@ -87,11 +62,8 @@ meta_x11_wm_toggle_maximize_vertically (MetaX11Display *x11_display,
 }
 
 void
-meta_x11_wm_toggle_maximize_horizontally (MetaX11Display *x11_display,
-                                          Window          frame_xwindow)
+meta_x11_wm_toggle_maximize_horizontally (MetaWindow *window)
 {
-  MetaWindow *window = window_from_frame (x11_display, frame_xwindow);
-
   if (meta_prefs_get_raise_on_click ())
     meta_window_raise (window);
 
@@ -102,11 +74,8 @@ meta_x11_wm_toggle_maximize_horizontally (MetaX11Display *x11_display,
 }
 
 void
-meta_x11_wm_toggle_maximize (MetaX11Display *x11_display,
-                             Window   frame_xwindow)
+meta_x11_wm_toggle_maximize (MetaWindow *window)
 {
-  MetaWindow *window = window_from_frame (x11_display, frame_xwindow);
-
   if (meta_prefs_get_raise_on_click ())
     meta_window_raise (window);
 
@@ -117,15 +86,12 @@ meta_x11_wm_toggle_maximize (MetaX11Display *x11_display,
 }
 
 void
-meta_x11_wm_show_window_menu (MetaX11Display     *x11_display,
-                              Window              frame_xwindow,
+meta_x11_wm_show_window_menu (MetaWindow         *window,
                               MetaWindowMenuType  menu,
                               int                 root_x,
                               int                 root_y,
                               uint32_t            timestamp)
 {
-  MetaWindow *window = window_from_frame (x11_display, frame_xwindow);
-
   if (meta_prefs_get_raise_on_click ())
     meta_window_raise (window);
   meta_window_focus (window, timestamp);
@@ -134,14 +100,11 @@ meta_x11_wm_show_window_menu (MetaX11Display     *x11_display,
 }
 
 void
-meta_x11_wm_show_window_menu_for_rect (MetaX11Display     *x11_display,
-                                       Window              frame_xwindow,
+meta_x11_wm_show_window_menu_for_rect (MetaWindow         *window,
                                        MetaWindowMenuType  menu,
                                        MetaRectangle      *rect,
                                        uint32_t            timestamp)
 {
-  MetaWindow *window = window_from_frame (x11_display, frame_xwindow);
-
   if (meta_prefs_get_raise_on_click ())
     meta_window_raise (window);
   meta_window_focus (window, timestamp);
@@ -150,8 +113,7 @@ meta_x11_wm_show_window_menu_for_rect (MetaX11Display     *x11_display,
 }
 
 gboolean
-meta_x11_wm_begin_grab_op (MetaX11Display *x11_display,
-                           Window          frame_xwindow,
+meta_x11_wm_begin_grab_op (MetaWindow     *window,
                            MetaGrabOp      op,
                            gboolean        pointer_already_grabbed,
                            gboolean        frame_action,
@@ -161,12 +123,7 @@ meta_x11_wm_begin_grab_op (MetaX11Display *x11_display,
                            int             root_x,
                            int             root_y)
 {
-  MetaWindow *window = window_from_frame (x11_display, frame_xwindow);
-  MetaDisplay *display;
-
-  display = meta_x11_display_get_display (x11_display);
-
-  return meta_display_begin_grab_op (display, window,
+  return meta_display_begin_grab_op (window->display, window,
                                      op, pointer_already_grabbed,
                                      frame_action,
                                      button, modmask,
@@ -207,11 +164,8 @@ meta_x11_wm_grab_buttons  (MetaX11Display *x11_display,
 }
 
 void
-meta_x11_wm_set_screen_cursor (MetaX11Display *x11_display,
-                               Window          frame_on_screen,
+meta_x11_wm_set_screen_cursor (MetaWindow     *window,
                                MetaCursor      cursor)
 {
-  MetaWindow *window = window_from_frame (x11_display, frame_on_screen);
-
   meta_frame_set_screen_cursor (window->frame, cursor);
 }

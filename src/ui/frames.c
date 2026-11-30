@@ -310,18 +310,9 @@ queue_recalc_func (gpointer key,
                    gpointer user_data)
 {
   MetaUIFrame *frame = value;
-  MetaFrames *frames = user_data;
 
   invalidate_whole_window (frame);
-  if (frame->xwindow != None)
-    {
-      meta_x11_wm_queue_frame_resize (frames->x11_display, frame->xwindow);
-    }
-  else
-    {
-      meta_window_frame_size_changed (frame->meta_window);
-      meta_window_queue (frame->meta_window, META_QUEUE_MOVE_RESIZE);
-    }
+  meta_x11_wm_queue_frame_resize (frame->meta_window);
 
   g_clear_object (&frame->text_layout);
 }
@@ -651,8 +642,7 @@ meta_ui_frame_unmanage (MetaUIFrame *frame)
     }
 
   /* restore the cursor */
-  meta_x11_wm_set_screen_cursor (frames->x11_display,
-                                 frame->xwindow,
+  meta_x11_wm_set_screen_cursor (frame->meta_window,
                                  META_CURSOR_DEFAULT);
 
   gdk_window_set_user_data (frame->window, NULL);
@@ -891,15 +881,12 @@ meta_frame_titlebar_event (MetaUIFrame        *frame,
                            int                 action)
 {
   MetaFrameFlags flags;
-  MetaX11Display *x11_display;
   uint32_t evtime;
   float x, y;
 
   g_assert (event->type == CLUTTER_BUTTON_PRESS ||
             event->type == CLUTTER_TOUCH_BEGIN ||
             event->type == CLUTTER_SCROLL);
-
-  x11_display = frame->frames->x11_display;
 
   flags = meta_frame_get_flags (frame->meta_window->frame);
 
@@ -924,7 +911,7 @@ meta_frame_titlebar_event (MetaUIFrame        *frame,
       {
         if (flags & META_FRAME_ALLOWS_MAXIMIZE)
           {
-            meta_x11_wm_toggle_maximize (x11_display, frame->xwindow);
+            meta_x11_wm_toggle_maximize (frame->meta_window);
           }
       }
       break;
@@ -933,8 +920,7 @@ meta_frame_titlebar_event (MetaUIFrame        *frame,
       {
         if (flags & META_FRAME_ALLOWS_MAXIMIZE)
           {
-            meta_x11_wm_toggle_maximize_horizontally (x11_display,
-                                                      frame->xwindow);
+            meta_x11_wm_toggle_maximize_horizontally (frame->meta_window);
           }
       }
       break;
@@ -943,7 +929,7 @@ meta_frame_titlebar_event (MetaUIFrame        *frame,
       {
         if (flags & META_FRAME_ALLOWS_MAXIMIZE)
           {
-            meta_x11_wm_toggle_maximize_vertically (x11_display, frame->xwindow);
+            meta_x11_wm_toggle_maximize_vertically (frame->meta_window);
           }
       }
       break;
@@ -960,8 +946,7 @@ meta_frame_titlebar_event (MetaUIFrame        *frame,
       break;
 
     case C_DESKTOP_TITLEBAR_ACTION_LOWER:
-      meta_x11_wm_user_lower_and_unfocus (x11_display,
-                                          frame->xwindow,
+      meta_x11_wm_user_lower_and_unfocus (frame->meta_window,
                                           evtime);
       break;
 
@@ -992,8 +977,7 @@ meta_frame_titlebar_event (MetaUIFrame        *frame,
       break;
 
     case C_DESKTOP_TITLEBAR_ACTION_MENU:
-      meta_x11_wm_show_window_menu (x11_display,
-                                    frame->xwindow,
+      meta_x11_wm_show_window_menu (frame->meta_window,
                                     META_WINDOW_MENU_WM,
                                     x, y, evtime);
       break;
@@ -1082,8 +1066,7 @@ meta_frames_try_grab_op (MetaUIFrame *frame,
   MetaFrames *frames = frame->frames;
   gboolean ret;
 
-  ret = meta_x11_wm_begin_grab_op (frames->x11_display,
-                                   frame->xwindow,
+  ret = meta_x11_wm_begin_grab_op (frame->meta_window,
                                    op,
                                    FALSE,
                                    TRUE,
@@ -1117,8 +1100,7 @@ meta_frames_retry_grab_op (MetaFrames *frames,
   op = frames->current_grab_op;
   frames->current_grab_op = META_GRAB_OP_NONE;
 
-  ret = meta_x11_wm_begin_grab_op (frames->x11_display,
-                                   frames->grab_frame->xwindow,
+  ret = meta_x11_wm_begin_grab_op (frames->grab_frame->meta_window,
                                    op,
                                    FALSE,
                                    TRUE,
@@ -1237,7 +1219,6 @@ static gboolean
 meta_frame_left_click_event (MetaUIFrame        *frame,
                              const ClutterEvent *event)
 {
-  MetaX11Display *x11_display = frame->frames->x11_display;
   MetaFrameControl control;
   guint32 evtime;
   gfloat x, y;
@@ -1269,20 +1250,32 @@ meta_frame_left_click_event (MetaUIFrame        *frame,
 
           rect = control_rect (control, &fgeom);
 
-          gdk_window_get_position (frame->window, &win_x, &win_y);
+          if (!frame->window)
+            {
+              MetaRectangle *buffer_rect = &frame->meta_window->buffer_rect;
+              int scale = meta_theme_get_window_scaling_factor ();
 
-          root_rect.x = win_x + rect->x;
-          root_rect.y = win_y + rect->y;
-          root_rect.width = rect->width;
-          root_rect.height = rect->height;
+              root_rect.x = buffer_rect->x + rect->x / scale;
+              root_rect.y = buffer_rect->y + rect->y / scale;
+              root_rect.width = rect->width / scale;
+              root_rect.height = rect->height / scale;
+            }
+          else
+            {
+              gdk_window_get_position (frame->window, &win_x, &win_y);
+
+              root_rect.x = win_x + rect->x;
+              root_rect.y = win_y + rect->y;
+              root_rect.width = rect->width;
+              root_rect.height = rect->height;
+            }
 
           /* if the compositor takes a grab for showing the menu, we will
            * get a LeaveNotify event we want to ignore, to keep the pressed
            * button state while the menu is open
            */
           frame->maybe_ignore_leave_notify = TRUE;
-          meta_x11_wm_show_window_menu_for_rect (x11_display,
-                                                 frame->xwindow,
+          meta_x11_wm_show_window_menu_for_rect (frame->meta_window,
                                                  META_WINDOW_MENU_WM,
                                                  &root_rect,
                                                  evtime);
@@ -1549,8 +1542,7 @@ meta_ui_frame_update_prelit_control (MetaUIFrame     *frame,
     }
 
   /* set/unset the prelight cursor */
-  meta_x11_wm_set_screen_cursor (frame->frames->x11_display,
-                                 frame->xwindow,
+  meta_x11_wm_set_screen_cursor (frame->meta_window,
                                  cursor);
 
   switch (control)
@@ -1643,10 +1635,19 @@ get_visible_frame_border_region (MetaUIFrame *frame)
                                 &borders);
 
   /* This region clips drawing into the frame's X window, so it is in protocol
-   * pixels like the borders above, while buffer_rect is in stage coordinates. */
-  meta_window_stage_to_protocol_size (frame->meta_window,
-                                      buffer_rect.width, buffer_rect.height,
-                                      &buffer_rect.width, &buffer_rect.height);
+   * pixels like the borders above, while buffer_rect is in stage coordinates.
+   * A Wayland window's frame is sized in the theme's pixels already. */
+  if (!frame->window)
+    {
+      buffer_rect.width = frame->wayland_width;
+      buffer_rect.height = frame->wayland_height;
+    }
+  else
+    {
+      meta_window_stage_to_protocol_size (frame->meta_window,
+                                          buffer_rect.width, buffer_rect.height,
+                                          &buffer_rect.width, &buffer_rect.height);
+    }
 
   /* Frame rect */
   area.x = 0;
@@ -1701,17 +1702,29 @@ meta_ui_frame_get_mask (MetaUIFrame           *frame,
   flags = meta_frame_get_flags (frame->meta_window->frame);
 
   meta_style_info_set_flags (frame->style_info, flags);
-  meta_frame_calc_borders (frame->meta_window->frame, &borders);
 
-  /* The mask is built at the shaped texture's resolution, which is stage
-   * coordinates, while the theme sizes itself with the X server's scaling
-   * factor. Expressing that factor in stage terms keeps the mask's corner
-   * radius matching the one the frame paints: it cancels to 1 under Xwayland,
-   * where the two scales are the same, and stays put on X11, where the stage
-   * is already protocol-sized.
-   */
   scale = meta_theme_get_window_scaling_factor ();
-  meta_window_protocol_to_stage_size (frame->meta_window, scale, 0, &scale, NULL);
+
+  if (!frame->window)
+    {
+      /* A Wayland window's frame is drawn, and masked, at the theme's
+       * scale (see meta_ui_frame_draw_wayland()) */
+      meta_ui_frame_get_borders (frame, &borders);
+    }
+  else
+    {
+      meta_frame_calc_borders (frame->meta_window->frame, &borders);
+
+      /* The mask is built at the shaped texture's resolution, which is stage
+       * coordinates, while the theme sizes itself with the X server's scaling
+       * factor. Expressing that factor in stage terms keeps the mask's corner
+       * radius matching the one the frame paints: it cancels to 1 under
+       * Xwayland, where the two scales are the same, and stays put on X11,
+       * where the stage is already protocol-sized.
+       */
+      meta_window_protocol_to_stage_size (frame->meta_window, scale, 0,
+                                          &scale, NULL);
+    }
 
   surface = cairo_get_target (cr);
   cairo_surface_get_device_scale (surface, &xscale, &yscale);
@@ -1775,6 +1788,69 @@ meta_frames_draw (GtkWidget *widget,
   cairo_region_destroy (region);
 
   return TRUE;
+}
+
+/**
+ * meta_ui_frame_draw_wayland:
+ * @frame: a Wayland window's frame
+ * @cr: a context on a transparent ARGB target of the frame's size
+ *
+ * Draws the frame of a Wayland window Muffin decorates, as the frame's
+ * X window shows it for an X11 window: the visible borders over black,
+ * shaped by the frame mask, and transparent elsewhere (the client area
+ * and the invisible borders).
+ */
+void
+meta_ui_frame_draw_wayland (MetaUIFrame *frame,
+                            cairo_t     *cr)
+{
+  MetaFrameBorders borders;
+  cairo_rectangle_int_t frame_rect;
+  cairo_region_t *region;
+  cairo_surface_t *mask;
+  cairo_t *mask_cr;
+
+  g_return_if_fail (frame->window == NULL);
+
+  if (frame->wayland_width <= 0 || frame->wayland_height <= 0)
+    return;
+
+  /* The mask takes the visible frame, as an X11 frame's does: the theme
+   * may draw around it (an outline, a shadow) into the invisible borders */
+  meta_ui_frame_get_borders (frame, &borders);
+  frame_rect.x = 0;
+  frame_rect.y = 0;
+  frame_rect.width = frame->wayland_width -
+                     borders.invisible.left - borders.invisible.right;
+  frame_rect.height = frame->wayland_height -
+                      borders.invisible.top - borders.invisible.bottom;
+
+  region = get_visible_frame_border_region (frame);
+
+  cairo_save (cr);
+  gdk_cairo_region (cr, region);
+  cairo_clip (cr);
+  cairo_set_source_rgb (cr, 0.0, 0.0, 0.0);
+  cairo_paint (cr);
+  meta_ui_frame_paint (frame, cr);
+  cairo_restore (cr);
+
+  mask = cairo_image_surface_create (CAIRO_FORMAT_A8,
+                                     frame->wayland_width,
+                                     frame->wayland_height);
+  mask_cr = cairo_create (mask);
+  gdk_cairo_region (mask_cr, region);
+  cairo_clip (mask_cr);
+  meta_ui_frame_get_mask (frame, &frame_rect, mask_cr);
+  cairo_destroy (mask_cr);
+
+  cairo_save (cr);
+  cairo_set_operator (cr, CAIRO_OPERATOR_DEST_IN);
+  cairo_mask_surface (cr, mask, 0, 0);
+  cairo_restore (cr);
+
+  cairo_surface_destroy (mask);
+  cairo_region_destroy (region);
 }
 
 static void
@@ -2006,31 +2082,52 @@ get_control (MetaUIFrame *frame, int root_x, int root_y)
   gboolean has_north_resize;
   cairo_rectangle_int_t client;
   int x, y;
-  int win_x, win_y;
-
-  gdk_window_get_position (frame->window, &win_x, &win_y);
-
-  /* The frame geometry below is all in protocol pixels, but the event
-   * coordinates arrive in stage coordinates. */
-  meta_window_stage_to_protocol_point (frame->meta_window,
-                                       root_x, root_y,
-                                       &root_x, &root_y,
-                                       META_ROUNDING_STRATEGY_ROUND);
-
-  x = root_x - win_x;
-  y = root_y - win_y;
 
   meta_window_get_client_area_rect (frame->meta_window, &client);
-  meta_window_stage_to_protocol_point (frame->meta_window,
-                                       client.x, client.y,
-                                       &client.x, &client.y,
-                                       META_ROUNDING_STRATEGY_ROUND);
-  meta_window_stage_to_protocol_size (frame->meta_window,
-                                      client.width, client.height,
-                                      &client.width, &client.height);
 
-  if (META_POINT_IN_RECT (x, y, client))
-    return META_FRAME_CONTROL_CLIENT_AREA;
+  if (!frame->window)
+    {
+      /* A Wayland window's frame covers its buffer rect in the stage and
+       * is laid out at the theme's scale */
+      MetaRectangle *buffer_rect = &frame->meta_window->buffer_rect;
+      int scale = meta_theme_get_window_scaling_factor ();
+
+      x = root_x - buffer_rect->x;
+      y = root_y - buffer_rect->y;
+
+      if (META_POINT_IN_RECT (x, y, client))
+        return META_FRAME_CONTROL_CLIENT_AREA;
+
+      x *= scale;
+      y *= scale;
+    }
+  else
+    {
+      int win_x, win_y;
+
+      gdk_window_get_position (frame->window, &win_x, &win_y);
+
+      /* The frame geometry below is all in protocol pixels, but the event
+       * coordinates arrive in stage coordinates. */
+      meta_window_stage_to_protocol_point (frame->meta_window,
+                                           root_x, root_y,
+                                           &root_x, &root_y,
+                                           META_ROUNDING_STRATEGY_ROUND);
+
+      x = root_x - win_x;
+      y = root_y - win_y;
+
+      meta_window_stage_to_protocol_point (frame->meta_window,
+                                           client.x, client.y,
+                                           &client.x, &client.y,
+                                           META_ROUNDING_STRATEGY_ROUND);
+      meta_window_stage_to_protocol_size (frame->meta_window,
+                                          client.width, client.height,
+                                          &client.width, &client.height);
+
+      if (META_POINT_IN_RECT (x, y, client))
+        return META_FRAME_CONTROL_CLIENT_AREA;
+    }
 
   meta_ui_frame_calc_geometry (frame, &fgeom);
 

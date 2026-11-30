@@ -38,6 +38,12 @@ G_DECLARE_FINAL_TYPE (MetaSurfaceContainerActorWayland,
                       META, SURFACE_CONTAINER_ACTOR_WAYLAND,
                       ClutterActor)
 
+#define META_TYPE_FRAME_ACTOR_WAYLAND (meta_frame_actor_wayland_get_type ())
+G_DECLARE_FINAL_TYPE (MetaFrameActorWayland,
+                      meta_frame_actor_wayland,
+                      META, FRAME_ACTOR_WAYLAND,
+                      ClutterActor)
+
 void meta_window_actor_wayland_rebuild_surface_tree (MetaWindowActor *actor);
 
 ClutterActor * meta_window_actor_wayland_get_surface_container (MetaWindowActorWayland *self);
