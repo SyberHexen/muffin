@@ -425,7 +425,25 @@ meta_surface_actor_get_image (MetaSurfaceActor      *self,
   MetaSurfaceActorPrivate *priv =
     meta_surface_actor_get_instance_private (self);
 
+  meta_surface_actor_prepare_texture (self);
+
   return meta_shaped_texture_get_image (priv->texture, clip);
+}
+
+/**
+ * meta_surface_actor_prepare_texture:
+ *
+ * Brings the texture up to date with the content before it is used,
+ * painted or read: a texture made from the content when needed (a YCbCr
+ * buffer's RGB) may not be.
+ */
+void
+meta_surface_actor_prepare_texture (MetaSurfaceActor *self)
+{
+  MetaSurfaceActorClass *klass = META_SURFACE_ACTOR_GET_CLASS (self);
+
+  if (klass->prepare_texture)
+    klass->prepare_texture (self);
 }
 
 MetaShapedTexture *
