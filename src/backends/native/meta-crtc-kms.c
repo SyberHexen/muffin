@@ -79,23 +79,26 @@ meta_crtc_kms_assign_primary_plane (MetaCrtc      *crtc,
                                     uint32_t       fb_id,
                                     MetaKmsUpdate *kms_update)
 {
-  return meta_crtc_kms_assign_primary_plane_scaled (crtc, fb_id, NULL,
+  return meta_crtc_kms_assign_primary_plane_scaled (crtc, fb_id, NULL, NULL,
                                                     kms_update);
 }
 
 /**
  * meta_crtc_kms_assign_primary_plane_scaled:
- * @src_rect: (nullable): the part of the framebuffer to show, scaled to the
- *   whole CRTC; %NULL for the mode's size from the top left
+ * @src_rect: (nullable): the part of the framebuffer to show, scaled to
+ *   @dst_rect; %NULL for the mode's size from the top left
+ * @dst_rect: (nullable): where on the CRTC to show it; %NULL for all of it
  *
  * Assigns @fb_id to the CRTC's primary plane. With @src_rect, the plane
- * crops and scales (atomic commits only: a legacy page flip keeps the
- * plane's source).
+ * crops and scales, and with @dst_rect it covers part of the CRTC, which
+ * shows its black background around it (atomic commits only: a legacy page
+ * flip keeps the plane's rectangles).
  */
 MetaKmsPlaneAssignment *
 meta_crtc_kms_assign_primary_plane_scaled (MetaCrtc                   *crtc,
                                            uint32_t                    fb_id,
                                            const MetaFixed16Rectangle *scanout_src,
+                                           const MetaFixed16Rectangle *scanout_dst,
                                            MetaKmsUpdate              *kms_update)
 {
   MetaCrtcConfig *crtc_config;
@@ -124,6 +127,8 @@ meta_crtc_kms_assign_primary_plane_scaled (MetaCrtc                   *crtc,
   };
   if (scanout_src)
     src_rect = *scanout_src;
+  if (scanout_dst)
+    dst_rect = *scanout_dst;
 
   flags = META_KMS_ASSIGN_PLANE_FLAG_NONE;
 

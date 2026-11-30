@@ -35,6 +35,8 @@ typedef struct _MetaDrmBufferPrivate
   gboolean bt1886;
   gboolean has_scanout_src;
   MetaFixed16Rectangle scanout_src;
+  gboolean has_scanout_dst;
+  MetaFixed16Rectangle scanout_dst;
 } MetaDrmBufferPrivate;
 
 G_DEFINE_ABSTRACT_TYPE_WITH_PRIVATE (MetaDrmBuffer, meta_drm_buffer,
@@ -170,6 +172,37 @@ meta_drm_buffer_get_scanout_src (MetaDrmBuffer        *buffer,
     *src_rect = priv->scanout_src;
 
   return priv->has_scanout_src;
+}
+
+/**
+ * meta_drm_buffer_set_scanout_dst:
+ * @dst_rect: where on the CRTC the plane shows it, in CRTC pixels
+ *
+ * For a client buffer scanned out covering part of the CRTC (a video over a
+ * black background): the rest shows the CRTC's black background. Without
+ * one, the plane covers the whole CRTC.
+ */
+void
+meta_drm_buffer_set_scanout_dst (MetaDrmBuffer              *buffer,
+                                 const MetaFixed16Rectangle *dst_rect)
+{
+  MetaDrmBufferPrivate *priv = meta_drm_buffer_get_instance_private (buffer);
+
+  priv->has_scanout_dst = dst_rect != NULL;
+  if (dst_rect)
+    priv->scanout_dst = *dst_rect;
+}
+
+gboolean
+meta_drm_buffer_get_scanout_dst (MetaDrmBuffer        *buffer,
+                                 MetaFixed16Rectangle *dst_rect)
+{
+  MetaDrmBufferPrivate *priv = meta_drm_buffer_get_instance_private (buffer);
+
+  if (priv->has_scanout_dst)
+    *dst_rect = priv->scanout_dst;
+
+  return priv->has_scanout_dst;
 }
 
 uint32_t
