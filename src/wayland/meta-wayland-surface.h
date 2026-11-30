@@ -482,9 +482,8 @@ void                meta_wayland_surface_get_buffer_size (MetaWaylandSurface *su
                                                           int                *width,
                                                           int                *height);
 
-gboolean            meta_wayland_surface_can_scanout_untransformed (MetaWaylandSurface *surface,
-                                                                    int                 mode_width,
-                                                                    int                 mode_height);
+gboolean            meta_wayland_surface_get_scanout_src_rect (MetaWaylandSurface *surface,
+                                                               graphene_rect_t    *src_rect);
 
 CoglScanout *       meta_wayland_surface_try_acquire_scanout (MetaWaylandSurface *surface,
                                                               CoglOnscreen       *onscreen);

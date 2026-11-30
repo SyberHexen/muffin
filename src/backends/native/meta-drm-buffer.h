@@ -55,4 +55,10 @@ void meta_drm_buffer_set_yuv_matrix (MetaDrmBuffer    *buffer,
 
 MetaKmsYuvMatrix meta_drm_buffer_get_yuv_matrix (MetaDrmBuffer *buffer);
 
+void meta_drm_buffer_set_scanout_src (MetaDrmBuffer              *buffer,
+                                      const MetaFixed16Rectangle *src_rect);
+
+gboolean meta_drm_buffer_get_scanout_src (MetaDrmBuffer        *buffer,
+                                          MetaFixed16Rectangle *src_rect);
+
 #endif /* META_DRM_BUFFER_H */
