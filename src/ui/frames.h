@@ -162,6 +162,9 @@ void meta_ui_frame_move_resize (MetaUIFrame *frame,
 
 void meta_ui_frame_queue_draw (MetaUIFrame *frame);
 
+void meta_ui_frame_draw_wayland (MetaUIFrame *frame,
+                                 cairo_t     *cr);
+
 gboolean meta_ui_frame_handle_event (MetaUIFrame *frame, const ClutterEvent *event);
 
 #endif

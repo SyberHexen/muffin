@@ -21,12 +21,15 @@
  */
 
 #include <float.h>
+#include <string.h>
 
 #include "compositor/clutter-utils.h"
 #include "compositor/meta-cullable.h"
 #include "compositor/meta-surface-actor-wayland.h"
 #include "compositor/meta-window-actor-wayland.h"
 #include "core/frame.h"
+#include "core/window-private.h"
+#include "ui/frames.h"
 #include "meta/meta-window-actor.h"
 #include "wayland/meta-wayland-buffer.h"
 #include "wayland/meta-wayland-single-pixel-buffer.h"
@@ -53,11 +56,78 @@ G_DEFINE_TYPE_WITH_CODE (MetaSurfaceContainerActorWayland,
                          G_IMPLEMENT_INTERFACE (META_TYPE_CULLABLE,
                                                 surface_container_cullable_iface_init))
 
+/*
+ * The frame of a window Muffin decorates, as the frame UI draws it. It
+ * covers the window actor and takes the pointer over the frame only, so
+ * the surfaces, which it doesn't overlap visually, keep theirs.
+ */
+struct _MetaFrameActorWayland
+{
+  ClutterActor parent;
+
+  /* The client area, in the actor's coordinates */
+  ClutterActorBox client_box;
+};
+
+G_DEFINE_TYPE (MetaFrameActorWayland, meta_frame_actor_wayland, CLUTTER_TYPE_ACTOR)
+
+static void
+pick_box_if_not_empty (ClutterActor       *actor,
+                       ClutterPickContext *pick_context,
+                       float               x1,
+                       float               y1,
+                       float               x2,
+                       float               y2)
+{
+  ClutterActorBox box = { x1, y1, x2, y2 };
+
+  if (x2 > x1 && y2 > y1)
+    clutter_actor_pick_box (actor, pick_context, &box);
+}
+
+static void
+meta_frame_actor_wayland_pick (ClutterActor       *actor,
+                               ClutterPickContext *pick_context)
+{
+  MetaFrameActorWayland *self = META_FRAME_ACTOR_WAYLAND (actor);
+  ClutterActorBox *client = &self->client_box;
+  float width, height;
+
+  if (!clutter_actor_should_pick_paint (actor))
+    return;
+
+  clutter_actor_get_size (actor, &width, &height);
+
+  pick_box_if_not_empty (actor, pick_context, 0, 0, width, client->y1);
+  pick_box_if_not_empty (actor, pick_context, 0, client->y2, width, height);
+  pick_box_if_not_empty (actor, pick_context, 0, client->y1, client->x1, client->y2);
+  pick_box_if_not_empty (actor, pick_context, client->x2, client->y1, width, client->y2);
+}
+
+static void
+meta_frame_actor_wayland_class_init (MetaFrameActorWaylandClass *klass)
+{
+  ClutterActorClass *actor_class = CLUTTER_ACTOR_CLASS (klass);
+
+  actor_class->pick = meta_frame_actor_wayland_pick;
+}
+
+static void
+meta_frame_actor_wayland_init (MetaFrameActorWayland *self)
+{
+  clutter_actor_set_reactive (CLUTTER_ACTOR (self), TRUE);
+}
+
 struct _MetaWindowActorWayland
 {
   MetaWindowActor parent;
 
   MetaSurfaceContainerActorWayland *surface_container;
+
+  /* The frame of a window Muffin decorates, drawn by the frame UI */
+  ClutterActor *frame_actor;
+  ClutterContent *frame_canvas;
+  gboolean frame_redraw_pending;
 };
 
 G_DEFINE_TYPE (MetaWindowActorWayland, meta_window_actor_wayland, META_TYPE_WINDOW_ACTOR)
@@ -139,6 +209,163 @@ meta_window_actor_wayland_get_surface_container (MetaWindowActorWayland *self)
   return CLUTTER_ACTOR (self->surface_container);
 }
 
+static gboolean
+on_frame_canvas_draw (ClutterCanvas *canvas,
+                      cairo_t       *cr,
+                      int            width,
+                      int            height,
+                      gpointer       user_data)
+{
+  MetaWindowActor *window_actor = META_WINDOW_ACTOR (user_data);
+  MetaWindow *window = meta_window_actor_get_meta_window (window_actor);
+
+  cairo_save (cr);
+  cairo_set_operator (cr, CAIRO_OPERATOR_CLEAR);
+  cairo_paint (cr);
+  cairo_restore (cr);
+
+  if (window && window->frame && window->frame->ui_frame)
+    meta_ui_frame_draw_wayland (window->frame->ui_frame, cr);
+
+  return TRUE;
+}
+
+static gboolean
+frame_is_fitted (MetaWindow *window)
+{
+  MetaFrameBorders borders, fitted;
+
+  meta_frame_calc_borders (window->frame, &borders);
+  meta_window_wayland_get_frame_borders (window, &fitted);
+
+  return memcmp (&borders, &fitted, sizeof (borders)) == 0;
+}
+
+static void
+on_ui_frame_redraw (MetaUIFrame *ui_frame,
+                    gpointer     user_data)
+{
+  MetaWindowActorWayland *self = META_WINDOW_ACTOR_WAYLAND (user_data);
+  MetaWindow *window =
+    meta_window_actor_get_meta_window (META_WINDOW_ACTOR (self));
+
+  if (!self->frame_canvas)
+    return;
+
+  /* A frame in a new state (maximized) is drawn once it is fitted around
+   * the size the client draws for it */
+  if (window && window->frame && !frame_is_fitted (window))
+    {
+      self->frame_redraw_pending = TRUE;
+      return;
+    }
+
+  clutter_content_invalidate (self->frame_canvas);
+}
+
+static void
+destroy_frame_actor (MetaWindowActorWayland *self)
+{
+  MetaWindow *window =
+    meta_window_actor_get_meta_window (META_WINDOW_ACTOR (self));
+
+  if (!self->frame_actor)
+    return;
+
+  if (window && window->frame && window->frame->ui_frame)
+    meta_ui_frame_set_redraw_func (window->frame->ui_frame, NULL, NULL);
+
+  g_signal_handlers_disconnect_by_func (self->frame_canvas,
+                                        on_frame_canvas_draw, self);
+  g_clear_object (&self->frame_canvas);
+  g_clear_pointer (&self->frame_actor, clutter_actor_destroy);
+}
+
+/*
+ * Shows the frame of a window Muffin decorates over the window actor's
+ * area: the frame UI draws it at the theme's scale, like an X11 frame
+ * window under Xwayland, and the actor scales it to the stage. The frame
+ * and the surfaces don't overlap, as the frame leaves the client area
+ * transparent.
+ */
+static void
+sync_frame_actor (MetaWindowActorWayland *self,
+                  MetaWindow             *window)
+{
+  MetaUIFrame *ui_frame;
+  MetaFrameActorWayland *frame_actor;
+  MetaFrameBorders borders;
+  cairo_rectangle_int_t client;
+
+  /* A closing window keeps the frame it had for its effects */
+  if (window && window->unmanaging)
+    return;
+
+  if (!window || !window->frame || !window->frame->ui_frame)
+    {
+      destroy_frame_actor (self);
+      return;
+    }
+
+  ui_frame = window->frame->ui_frame;
+
+  if (!self->frame_actor)
+    {
+      self->frame_canvas = clutter_canvas_new ();
+      g_signal_connect (self->frame_canvas, "draw",
+                        G_CALLBACK (on_frame_canvas_draw), self);
+
+      self->frame_actor = g_object_new (META_TYPE_FRAME_ACTOR_WAYLAND, NULL);
+      clutter_actor_set_content (self->frame_actor, self->frame_canvas);
+      clutter_actor_set_content_scaling_filters (self->frame_actor,
+                                                 CLUTTER_SCALING_FILTER_TRILINEAR,
+                                                 CLUTTER_SCALING_FILTER_LINEAR);
+      clutter_actor_add_child (CLUTTER_ACTOR (self), self->frame_actor);
+
+      meta_ui_frame_set_redraw_func (ui_frame, on_ui_frame_redraw, self);
+    }
+
+  meta_window_wayland_get_frame_borders (window, &borders);
+
+  /* A frame without borders (a fullscreen window's) shows nothing: no
+   * transparent window-sized image to keep and paint */
+  if (borders.total.left == 0 && borders.total.right == 0 &&
+      borders.total.top == 0 && borders.total.bottom == 0)
+    {
+      clutter_canvas_set_size (CLUTTER_CANVAS (self->frame_canvas), 1, 1);
+      clutter_actor_hide (self->frame_actor);
+    }
+  else
+    {
+      clutter_canvas_set_size (CLUTTER_CANVAS (self->frame_canvas),
+                               MAX (ui_frame->wayland_width, 1),
+                               MAX (ui_frame->wayland_height, 1));
+      clutter_actor_show (self->frame_actor);
+    }
+
+  clutter_actor_set_position (self->frame_actor, 0.0f, 0.0f);
+  clutter_actor_set_size (self->frame_actor,
+                          window->buffer_rect.width,
+                          window->buffer_rect.height);
+
+  client.x = borders.total.left;
+  client.y = borders.total.top;
+  client.width = window->buffer_rect.width -
+                 borders.total.left - borders.total.right;
+  client.height = window->buffer_rect.height -
+                  borders.total.top - borders.total.bottom;
+  frame_actor = META_FRAME_ACTOR_WAYLAND (self->frame_actor);
+  frame_actor->client_box = (ClutterActorBox) {
+    client.x, client.y, client.x + client.width, client.y + client.height
+  };
+
+  if (self->frame_redraw_pending && frame_is_fitted (window))
+    {
+      self->frame_redraw_pending = FALSE;
+      clutter_content_invalidate (self->frame_canvas);
+    }
+}
+
 /**
  * meta_window_actor_wayland_sync_surface_container:
  *
@@ -162,6 +389,8 @@ meta_window_actor_wayland_sync_surface_container (MetaWindowActorWayland *self)
     }
 
   clutter_actor_set_position (CLUTTER_ACTOR (self->surface_container), x, y);
+
+  sync_frame_actor (self, window);
 }
 
 static gboolean
@@ -330,6 +559,8 @@ meta_window_actor_wayland_dispose (GObject *object)
   meta_window_actor_get_surface (window_actor);
   GList *children;
   GList *l;
+
+  destroy_frame_actor (self);
 
   if (self->surface_container)
     {
