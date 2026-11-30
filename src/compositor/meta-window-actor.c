@@ -39,6 +39,7 @@
 
 #ifdef HAVE_WAYLAND
 #include "compositor/meta-surface-actor-wayland.h"
+#include "compositor/meta-window-actor-wayland.h"
 #include "wayland/meta-wayland-surface.h"
 #endif
 
@@ -441,9 +442,12 @@ meta_window_actor_dispose (GObject *object)
   if (priv->surface)
     {
       ClutterActor *surface_actor = CLUTTER_ACTOR (priv->surface);
+      ClutterActor *parent = clutter_actor_get_parent (surface_actor);
 
-      if (clutter_actor_get_parent (surface_actor) == CLUTTER_ACTOR (self))
-        clutter_actor_remove_child (CLUTTER_ACTOR (self), surface_actor);
+      /* The window actor, or the surface container of a Wayland one */
+      if (parent == CLUTTER_ACTOR (self) ||
+          (parent && clutter_actor_get_parent (parent) == CLUTTER_ACTOR (self)))
+        clutter_actor_remove_child (parent, surface_actor);
 
       g_clear_object (&priv->surface);
     }
@@ -1165,6 +1169,24 @@ meta_window_actor_get_geometry_scale (MetaWindowActor *window_actor)
   return priv->geometry_scale;
 }
 
+/* The surface actors of the window: the window actor's children, or those
+ * of the surface container of a Wayland one */
+static int
+count_surface_actors (MetaWindowActor *self)
+{
+#ifdef HAVE_WAYLAND
+  if (META_IS_WINDOW_ACTOR_WAYLAND (self))
+    {
+      ClutterActor *container =
+        meta_window_actor_wayland_get_surface_container (META_WINDOW_ACTOR_WAYLAND (self));
+
+      return clutter_actor_get_n_children (container);
+    }
+#endif
+
+  return clutter_actor_get_n_children (CLUTTER_ACTOR (self));
+}
+
 /* The scale windows are captured at for screen casts: that of the window's
  * buffer, so a cast shows it at the resolution the client drew it, as
  * meta_window_actor_get_image() does, and not at the actor's resource scale,
@@ -1179,7 +1201,7 @@ get_capture_scale (MetaWindowActor *window_actor)
   float viewport_scale;
 
   stex = meta_surface_actor_get_texture (priv->surface);
-  if (clutter_actor_get_n_children (CLUTTER_ACTOR (window_actor)) == 1 &&
+  if (count_surface_actors (window_actor) == 1 &&
       meta_shaped_texture_get_viewport_scale (stex, &viewport_scale) &&
       viewport_scale >= 1.0f)
     return viewport_scale;
@@ -1290,7 +1312,7 @@ capture_needs_paint (MetaWindowActor *window_actor)
     meta_window_actor_get_instance_private (window_actor);
   MetaShapedTexture *stex = meta_surface_actor_get_texture (priv->surface);
 
-  return clutter_actor_get_n_children (CLUTTER_ACTOR (window_actor)) != 1 ||
+  return count_surface_actors (window_actor) != 1 ||
          meta_shaped_texture_should_get_via_offscreen (stex);
 }
 
@@ -1643,7 +1665,7 @@ meta_window_actor_get_image (MetaWindowActor *self,
   clutter_actor_inhibit_culling (actor);
 
   stex = meta_surface_actor_get_texture (priv->surface);
-  if (clutter_actor_get_n_children (actor) == 1 &&
+  if (count_surface_actors (self) == 1 &&
       !meta_shaped_texture_should_get_via_offscreen (stex))
     {
       MetaRectangle *surface_clip = NULL;
@@ -1679,7 +1701,7 @@ meta_window_actor_get_image (MetaWindowActor *self,
    * Paint at the buffer's own scale so the capture reproduces it instead of
    * resampling it. Viewports that stretch or shrink content, and windows
    * with subsurfaces, keep the resource scale. */
-  if (clutter_actor_get_n_children (actor) == 1 &&
+  if (count_surface_actors (self) == 1 &&
       meta_shaped_texture_get_viewport_scale (stex, &viewport_scale) &&
       viewport_scale >= 1.0f && viewport_scale < resource_scale)
     resource_scale = viewport_scale;
