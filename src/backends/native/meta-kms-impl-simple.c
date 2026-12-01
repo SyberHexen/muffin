@@ -995,6 +995,10 @@ process_page_flip (MetaKmsImpl    *impl,
            * next vertical blank instead */
           if (ret == -EINVAL && async)
             {
+              meta_topic (META_DEBUG_KMS,
+                          "CRTC %u: driver refused a flip at once, "
+                          "flipping at the vertical blank\n",
+                          meta_kms_crtc_get_id (crtc));
               meta_kms_page_flip_data_unref (page_flip_data);
               ret = drmModePageFlip (fd,
                                      meta_kms_crtc_get_id (crtc),
@@ -3203,6 +3207,10 @@ send_atomic_commit (MetaKmsImplSimple  *impl_simple,
   /* The driver may not flip this buffer at once: at the vertical blank */
   if (ret == -EINVAL && (flags & DRM_MODE_PAGE_FLIP_ASYNC))
     {
+      meta_topic (META_DEBUG_KMS,
+                  "CRTC %u: driver refused an atomic flip at once, "
+                  "flipping at the vertical blank\n",
+                  commit->crtc ? meta_kms_crtc_get_id (commit->crtc) : 0);
       meta_kms_page_flip_data_unref (page_flip_data);
       flags &= ~DRM_MODE_PAGE_FLIP_ASYNC;
       ret = drmModeAtomicCommit (commit->adev->fd, commit->req, flags,
