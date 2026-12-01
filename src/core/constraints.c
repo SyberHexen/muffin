@@ -865,6 +865,7 @@ constrain_custom_rule (MetaWindow         *window,
   int adjusted_rel_y;
   MetaPlacementRule current_rule;
   MetaWindow *parent;
+  MetaRectangle parent_geometry = { 0 };
   int parent_x, parent_y;
 
   if (priority > PRIORITY_CUSTOM_RULE)
@@ -875,10 +876,21 @@ constrain_custom_rule (MetaWindow         *window,
     return TRUE;
 
   parent = meta_window_get_transient_for (window);
+
+  /* Placement is relative to the parent's window geometry, within the
+   * frame Muffin draws for it */
+  if (parent)
+    {
+      parent_geometry = parent->rect;
+      if (parent->frame)
+        meta_window_frame_rect_to_client_rect (parent, &parent->rect,
+                                               &parent_geometry);
+    }
+
   if (parent && window->placement.state == META_PLACEMENT_STATE_CONSTRAINED_FINISHED)
     {
-      placement_rule->parent_rect.x = parent->rect.x;
-      placement_rule->parent_rect.y = parent->rect.y;
+      placement_rule->parent_rect.x = parent_geometry.x;
+      placement_rule->parent_rect.y = parent_geometry.y;
     }
   parent_x = placement_rule->parent_rect.x;
   parent_y = placement_rule->parent_rect.y;
@@ -902,8 +914,8 @@ constrain_custom_rule (MetaWindow         *window,
     case META_PLACEMENT_STATE_CONSTRAINED_FINISHED:
     case META_PLACEMENT_STATE_INVALIDATED:
       temporary_rect = (MetaRectangle) {
-        .x = (parent ? parent->rect.x : parent_x) + window->placement.current.rel_x,
-        .y = (parent ? parent->rect.y : parent_y) + window->placement.current.rel_y,
+        .x = (parent ? parent_geometry.x : parent_x) + window->placement.current.rel_x,
+        .y = (parent ? parent_geometry.y : parent_y) + window->placement.current.rel_y,
         .width = info->current.width,
         .height = info->current.height,
       };
