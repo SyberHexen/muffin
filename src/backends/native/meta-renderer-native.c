@@ -222,7 +222,7 @@ typedef struct _MetaOnscreenNative
   MetaRendererView *view;
   int total_pending_flips;
 
-  /* The frame being flipped is shown at once (direct scanout only) */
+  /* The frame being flipped is shown at once */
   gboolean next_flip_async;
 
   uint64_t logged_scanout_modifier;
@@ -1415,7 +1415,8 @@ meta_onscreen_native_flip_crtc (CoglOnscreen     *onscreen,
                                &page_flip_feedback,
                                g_object_ref (view),
                                kms_update);
-      if (onscreen_native->next_flip_async && gpu_kms == render_gpu)
+      /* The render GPU's own buffer, or a secondary GPU's copy of it */
+      if (onscreen_native->next_flip_async)
         meta_kms_update_set_page_flip_async (kms_update,
                                              meta_crtc_kms_get_kms_crtc (crtc));
 
@@ -2259,8 +2260,16 @@ meta_onscreen_native_swap_buffers_with_damage (CoglOnscreen *onscreen,
 
   ensure_crtc_modes (onscreen, kms_update);
 
+  /* A view that tears shows its composited frame at once too (see
+   * view_tears_composited()) */
+  onscreen_native->next_flip_async =
+    onscreen_native->view &&
+    clutter_stage_view_is_tearing (CLUTTER_STAGE_VIEW (onscreen_native->view));
+  cogl_frame_info_set_tearing (frame_info, onscreen_native->next_flip_async);
+
   onscreen_native->pending_queue_swap_notify_frame_count = renderer_native->frame_counter;
   meta_onscreen_native_flip_crtcs (onscreen, kms_update);
+  onscreen_native->next_flip_async = FALSE;
 
   /*
    * If we changed EGL context, cogl will have the wrong idea about what is
