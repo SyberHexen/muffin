@@ -1371,8 +1371,15 @@ meta_window_wayland_finish_move_resize (MetaWindow              *window,
               parent = meta_window_get_transient_for (window);
               if (parent)
                 {
-                  rect.x = parent->rect.x + acked_configuration->rel_x;
-                  rect.y = parent->rect.y + acked_configuration->rel_y;
+                  MetaRectangle parent_geometry = parent->rect;
+
+                  /* Relative to the parent's window geometry, within the
+                   * frame Muffin draws for it */
+                  if (parent->frame)
+                    meta_window_frame_rect_to_client_rect (parent, &parent->rect,
+                                                           &parent_geometry);
+                  rect.x = parent_geometry.x + acked_configuration->rel_x;
+                  rect.y = parent_geometry.y + acked_configuration->rel_y;
                 }
               else
                 {
