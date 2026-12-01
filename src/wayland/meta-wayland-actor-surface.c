@@ -129,6 +129,8 @@ meta_wayland_actor_surface_queue_frame_callbacks (MetaWaylandActorSurface *actor
 
   meta_wayland_compositor_add_frame_callback_surface (surface->compositor,
                                                       surface);
+  /* The callbacks go out once a monitor the surface is on was drawn */
+  meta_wayland_surface_queue_redraw_if_frozen (surface);
 }
 
 void
