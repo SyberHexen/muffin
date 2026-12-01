@@ -130,6 +130,56 @@ software_cursor_overlaps_view (const MetaRectangle *view_layout)
     return graphene_rect_intersection (&view_rect, &cursor_rect, NULL);
 }
 
+/*
+ * Whether a view that composites may still show its frames at once: a
+ * fullscreen window alone on it that asks for its frames to be shown at
+ * once (a game with vsync off) gets that whether its buffer is scanned out
+ * or composited, as on a monitor of another GPU, which composites. Only
+ * then: other content on the view would tear with it.
+ */
+static gboolean
+view_tears_composited (MetaCompositor   *compositor,
+                       ClutterStageView *stage_view)
+{
+  MetaWindowActor *window_actor;
+  MetaSurfaceActor *surface_actor;
+  MetaWaylandSurface *surface;
+  MetaWindow *window;
+  MetaRectangle view_layout;
+
+  if (!tearing_allowed () ||
+      meta_compositor_is_unredirect_inhibited (compositor))
+    return FALSE;
+
+  window_actor = meta_compositor_get_top_window_actor_for_view (compositor,
+                                                               stage_view);
+  if (!window_actor)
+    return FALSE;
+
+  window = meta_window_actor_get_meta_window (window_actor);
+  if (!window || !meta_window_is_fullscreen (window))
+    return FALSE;
+
+  clutter_stage_view_get_layout (stage_view, &view_layout);
+  if (!meta_rectangle_equal (&window->buffer_rect, &view_layout))
+    return FALSE;
+
+  /* The window shown as it is: no effect animating it */
+  if (meta_window_actor_effect_in_progress (window_actor) ||
+      clutter_actor_has_transitions (CLUTTER_ACTOR (window_actor)))
+    return FALSE;
+
+  surface_actor = meta_window_actor_get_surface (window_actor);
+  if (!surface_actor || !META_IS_SURFACE_ACTOR_WAYLAND (surface_actor) ||
+      meta_surface_actor_is_obscured (surface_actor))
+    return FALSE;
+
+  surface =
+    meta_surface_actor_wayland_get_surface (META_SURFACE_ACTOR_WAYLAND (surface_actor));
+
+  return surface && meta_wayland_surface_wants_tearing (surface);
+}
+
 static void
 maybe_assign_primary_plane (MetaCompositor *compositor)
 {
@@ -397,7 +447,9 @@ reconcile:
           if (!scanout)
             {
               clutter_stage_view_assign_next_scanout (stage_view, NULL);
-              clutter_stage_view_set_tearing (stage_view, FALSE);
+              clutter_stage_view_set_tearing (stage_view,
+                                              view_tears_composited (compositor,
+                                                                     stage_view));
             }
 
           if (old_candidate && old_candidate != new_candidate)
