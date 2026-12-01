@@ -2316,8 +2316,15 @@ meta_wayland_xdg_positioner_to_placement (MetaWaylandXdgPositioner *xdg_position
                                           MetaWindow               *parent_window)
 {
   MetaRectangle parent_rect;
+  MetaRectangle frame_rect;
 
-  meta_window_get_frame_rect (parent_window, &parent_rect);
+  /* What positioners are relative to: the parent's window geometry, which
+   * is within its frame when Muffin decorates it */
+  meta_window_get_frame_rect (parent_window, &frame_rect);
+  parent_rect = frame_rect;
+  if (parent_window->frame)
+    meta_window_frame_rect_to_client_rect (parent_window, &frame_rect,
+                                           &parent_rect);
 
   if (xdg_positioner->acked_parent_configure)
     {
@@ -2335,8 +2342,19 @@ meta_wayland_xdg_positioner_to_placement (MetaWaylandXdgPositioner *xdg_position
             {
               if (configuration->has_position)
                 {
-                  parent_rect.x = configuration->x;
-                  parent_rect.y = configuration->y;
+                  MetaRectangle configured_frame = {
+                    .x = configuration->x,
+                    .y = configuration->y,
+                  };
+                  MetaRectangle configured_client = configured_frame;
+
+                  /* A configured position is the frame's */
+                  if (parent_window->frame)
+                    meta_window_frame_rect_to_client_rect (parent_window,
+                                                           &configured_frame,
+                                                           &configured_client);
+                  parent_rect.x = configured_client.x;
+                  parent_rect.y = configured_client.y;
                 }
               if (configuration->has_size)
                 {
