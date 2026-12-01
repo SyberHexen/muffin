@@ -400,6 +400,8 @@ CoglTexture *       meta_wayland_surface_get_texture (MetaWaylandSurface *surfac
 
 MetaSurfaceActor *  meta_wayland_surface_get_actor (MetaWaylandSurface *surface);
 
+void                meta_wayland_surface_queue_redraw_if_frozen (MetaWaylandSurface *surface);
+
 void                meta_wayland_surface_process_queued_updates (MetaWaylandSurface *surface);
 
 void                meta_wayland_surface_notify_geometry_changed (MetaWaylandSurface *surface);

@@ -2526,6 +2526,26 @@ meta_wayland_surface_get_actor (MetaWaylandSurface *surface)
   return meta_wayland_actor_surface_get_actor (META_WAYLAND_ACTOR_SURFACE (surface->role));
 }
 
+/**
+ * meta_wayland_surface_queue_redraw_if_frozen:
+ *
+ * What a surface commits that waits for its monitor to be drawn (frame
+ * callbacks, a FIFO barrier) is released after the next redraw of that
+ * monitor. A frozen actor (its window waits for the client to draw a new
+ * size, as for a size change effect) doesn't draw what's committed, so no
+ * redraw would come, and a client waiting on it before drawing that size
+ * would wait for good. Draw the monitor anyway, at its pace, with what the
+ * actor shows.
+ */
+void
+meta_wayland_surface_queue_redraw_if_frozen (MetaWaylandSurface *surface)
+{
+  MetaSurfaceActor *actor = meta_wayland_surface_get_actor (surface);
+
+  if (actor && meta_surface_actor_is_frozen (actor))
+    clutter_actor_queue_redraw (CLUTTER_ACTOR (actor));
+}
+
 void
 meta_wayland_surface_notify_geometry_changed (MetaWaylandSurface *surface)
 {
