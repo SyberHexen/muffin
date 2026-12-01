@@ -56,6 +56,10 @@ meta_wayland_fifo_set_barrier (MetaWaylandSurface *surface,
 
   surface->fifo.barrier_needs_paint = had_damage;
 
+  /* The barrier is cleared once the surface's monitor was drawn */
+  if (had_damage)
+    meta_wayland_surface_queue_redraw_if_frozen (surface);
+
   if (surface->fifo.barrier)
     return;
 
