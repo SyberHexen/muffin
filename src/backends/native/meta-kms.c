@@ -1044,6 +1044,78 @@ make_thread_realtime (MetaKms *kms)
              kms->realtime_priority);
 }
 
+/* Has RealtimeKit give the impl thread the highest priority it allows
+ * without real-time scheduling (the lowest nice level). Unlike a real-time
+ * thread, it can't get Muffin killed when the kernel keeps it busy for
+ * long, as under heavy memory pressure; it is scheduled ahead of normal
+ * processes all the same. */
+static void
+make_thread_high_priority (void)
+{
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GDBusConnection) bus = NULL;
+  g_autoptr (GVariant) min_nice = NULL;
+  g_autoptr (GVariant) reply = NULL;
+  int32_t nice_level;
+
+  bus = g_bus_get_sync (G_BUS_TYPE_SYSTEM, NULL, &error);
+  if (!bus)
+    {
+      g_warning ("KMS thread stays at normal priority: %s", error->message);
+      return;
+    }
+
+  if (!get_rtkit_property (bus, "MinNiceLevel", &min_nice) ||
+      !g_variant_is_of_type (min_nice, G_VARIANT_TYPE_INT32))
+    {
+      g_warning ("KMS thread stays at normal priority: no RealtimeKit");
+      return;
+    }
+
+  nice_level = g_variant_get_int32 (min_nice);
+  if (nice_level >= 0)
+    {
+      g_warning ("KMS thread stays at normal priority: RealtimeKit allows "
+                 "no higher priority");
+      return;
+    }
+
+  reply = g_dbus_connection_call_sync (bus,
+                                       "org.freedesktop.RealtimeKit1",
+                                       "/org/freedesktop/RealtimeKit1",
+                                       "org.freedesktop.RealtimeKit1",
+                                       "MakeThreadHighPriority",
+                                       g_variant_new ("(ti)",
+                                                      (guint64) syscall (SYS_gettid),
+                                                      nice_level),
+                                       NULL,
+                                       G_DBUS_CALL_FLAGS_NONE,
+                                       -1, NULL, &error);
+  if (!reply)
+    {
+      g_warning ("KMS thread stays at normal priority: %s", error->message);
+      return;
+    }
+
+  g_message ("KMS thread runs at high priority (nice level %d)", nice_level);
+}
+
+/* High priority by default; MUFFIN_DEBUG_KMS_SCHEDULING_PRIORITY selects
+ * "realtime" (for experiments: the kernel kills Muffin when a real-time
+ * thread runs too long without sleeping) or "normal". */
+static void
+set_thread_scheduling (MetaKms *kms)
+{
+  const char *priority = g_getenv ("MUFFIN_DEBUG_KMS_SCHEDULING_PRIORITY");
+
+  if (g_strcmp0 (priority, "realtime") == 0)
+    make_thread_realtime (kms);
+  else if (g_strcmp0 (priority, "normal") == 0)
+    g_message ("KMS thread runs at normal priority");
+  else
+    make_thread_high_priority ();
+}
+
 static gpointer
 impl_thread_func (gpointer user_data)
 {
@@ -1051,7 +1123,7 @@ impl_thread_func (gpointer user_data)
 
   g_main_context_push_thread_default (kms->impl_context);
 
-  make_thread_realtime (kms);
+  set_thread_scheduling (kms);
   g_main_loop_run (kms->impl_loop);
   g_clear_object (&kms->rtkit_bus);
 
