@@ -147,8 +147,10 @@ view_tears_composited (MetaCompositor   *compositor,
   MetaWindow *window;
   MetaRectangle view_layout;
 
+  clutter_stage_view_get_layout (stage_view, &view_layout);
+
   if (!tearing_allowed () ||
-      meta_compositor_is_unredirect_inhibited (compositor))
+      meta_compositor_is_unredirect_inhibited_for_rect (compositor, &view_layout))
     return FALSE;
 
   window_actor = meta_compositor_get_top_window_actor_for_view (compositor,
@@ -160,7 +162,6 @@ view_tears_composited (MetaCompositor   *compositor,
   if (!window || !meta_window_is_fullscreen (window))
     return FALSE;
 
-  clutter_stage_view_get_layout (stage_view, &view_layout);
   if (!meta_rectangle_equal (&window->buffer_rect, &view_layout))
     return FALSE;
 
@@ -201,8 +202,6 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
      */
     if (!meta_prefs_get_scanout_fullscreen_windows ())
       gated_reason = "scanout-fullscreen-windows is off";
-    else if (meta_compositor_is_unredirect_inhibited (compositor))
-      gated_reason = "unredirect inhibited";
     else
       gated_reason = NULL;
 
@@ -233,6 +232,13 @@ maybe_assign_primary_plane (MetaCompositor *compositor)
             }
 
           clutter_stage_view_get_layout (stage_view, &view_layout);
+
+          /* Inhibited for every monitor, or for one this view shows (an
+           * animation on it) */
+          reason = "unredirect inhibited";
+          if (meta_compositor_is_unredirect_inhibited_for_rect (compositor,
+                                                                &view_layout))
+            goto reconcile;
 
           reason = "no window on view";
           window_actor =

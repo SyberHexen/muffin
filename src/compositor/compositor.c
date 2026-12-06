@@ -152,6 +152,8 @@ typedef struct _MetaCompositorPrivate
   gboolean needs_top_window_update;
 
   int disable_unredirect_count;
+  /* Monitor index -> count, for inhibitions limited to some monitors */
+  GHashTable *monitor_unredirect_counts;
 
   int switch_workspace_in_progress;
 
@@ -672,6 +674,15 @@ static void
 on_monitors_changed (MetaMonitorManager *monitor_manager,
                      MetaCompositor     *compositor)
 {
+  MetaCompositorPrivate *priv =
+    meta_compositor_get_instance_private (compositor);
+
+  /* Monitor indices may now mean other monitors: drop the inhibitions
+   * rather than apply them to the wrong ones. Their callers' enable calls
+   * are then ignored. */
+  if (priv->monitor_unredirect_counts)
+    g_hash_table_remove_all (priv->monitor_unredirect_counts);
+
   if (!meta_is_wayland_compositor ())
     rebuild_x11_background_actors (compositor);
 }
@@ -1781,6 +1792,7 @@ meta_compositor_dispose (GObject *object)
     meta_compositor_get_instance_private (compositor);
 
   g_clear_pointer (&priv->laters, meta_laters_free);
+  g_clear_pointer (&priv->monitor_unredirect_counts, g_hash_table_unref);
 
   g_clear_signal_handler (&priv->stage_before_paint_id, priv->stage);
   g_clear_signal_handler (&priv->stage_after_paint_id, priv->stage);
@@ -1937,6 +1949,104 @@ meta_compositor_is_unredirect_inhibited (MetaCompositor *compositor)
     meta_compositor_get_instance_private (compositor);
 
   return priv->disable_unredirect_count > 0;
+}
+
+/**
+ * meta_disable_unredirect_for_monitor:
+ * @display: a #MetaDisplay
+ * @monitor: the index of a monitor
+ *
+ * Disables unredirection on @monitor only, for something drawn on it alone,
+ * like an animation: fullscreen windows on other monitors stay unredirected.
+ * Undo with meta_enable_unredirect_for_monitor().
+ */
+void
+meta_disable_unredirect_for_monitor (MetaDisplay *display,
+                                     int          monitor)
+{
+  MetaCompositor *compositor;
+  MetaCompositorPrivate *priv;
+  gpointer key = GINT_TO_POINTER (monitor);
+
+  if (display->closing || monitor < 0)
+    return;
+
+  compositor = get_compositor_for_display (display);
+  priv = meta_compositor_get_instance_private (compositor);
+
+  if (!priv->monitor_unredirect_counts)
+    priv->monitor_unredirect_counts = g_hash_table_new (NULL, NULL);
+
+  g_hash_table_insert (priv->monitor_unredirect_counts, key,
+                       GINT_TO_POINTER (GPOINTER_TO_INT (
+                         g_hash_table_lookup (priv->monitor_unredirect_counts,
+                                              key)) + 1));
+}
+
+/**
+ * meta_enable_unredirect_for_monitor:
+ * @display: a #MetaDisplay
+ * @monitor: the index of a monitor
+ *
+ * Undoes a meta_disable_unredirect_for_monitor() call for @monitor.
+ */
+void
+meta_enable_unredirect_for_monitor (MetaDisplay *display,
+                                    int          monitor)
+{
+  MetaCompositor *compositor;
+  MetaCompositorPrivate *priv;
+  gpointer key = GINT_TO_POINTER (monitor);
+  int count;
+
+  if (display->closing)
+    return;
+
+  compositor = get_compositor_for_display (display);
+  priv = meta_compositor_get_instance_private (compositor);
+
+  /* Inhibitions are dropped when the monitors change */
+  if (!priv->monitor_unredirect_counts)
+    return;
+  count = GPOINTER_TO_INT (g_hash_table_lookup (priv->monitor_unredirect_counts,
+                                                key));
+  if (count > 1)
+    g_hash_table_insert (priv->monitor_unredirect_counts, key,
+                         GINT_TO_POINTER (count - 1));
+  else
+    g_hash_table_remove (priv->monitor_unredirect_counts, key);
+}
+
+/* Whether unredirection is inhibited for everything, or for a monitor
+ * overlapping @rect (in stage coordinates) */
+gboolean
+meta_compositor_is_unredirect_inhibited_for_rect (MetaCompositor *compositor,
+                                                  MetaRectangle  *rect)
+{
+  MetaCompositorPrivate *priv =
+    meta_compositor_get_instance_private (compositor);
+  GHashTableIter iter;
+  gpointer key;
+
+  if (priv->disable_unredirect_count > 0)
+    return TRUE;
+  if (!priv->monitor_unredirect_counts)
+    return FALSE;
+
+  g_hash_table_iter_init (&iter, priv->monitor_unredirect_counts);
+  while (g_hash_table_iter_next (&iter, &key, NULL))
+    {
+      int monitor = GPOINTER_TO_INT (key);
+      MetaRectangle geometry;
+
+      if (monitor >= meta_display_get_n_monitors (priv->display))
+        continue;
+      meta_display_get_monitor_geometry (priv->display, monitor, &geometry);
+      if (meta_rectangle_overlap (&geometry, rect))
+        return TRUE;
+    }
+
+  return FALSE;
 }
 
 #define FLASH_TIME_MS 50

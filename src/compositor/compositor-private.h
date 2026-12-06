@@ -70,6 +70,9 @@ void meta_compositor_redirect_x11_windows (MetaCompositor *compositor);
 
 gboolean meta_compositor_is_unredirect_inhibited (MetaCompositor *compositor);
 
+gboolean meta_compositor_is_unredirect_inhibited_for_rect (MetaCompositor *compositor,
+                                                          MetaRectangle  *rect);
+
 gboolean meta_compositor_window_can_occlude (MetaWindow *window);
 
 void meta_compositor_invalidate_top_window (MetaCompositor *compositor);
