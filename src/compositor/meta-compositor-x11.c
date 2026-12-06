@@ -389,8 +389,18 @@ maybe_unredirect_top_window (MetaCompositorX11 *compositor_x11)
       goto out;
     }
 
-  reason = NULL;
+  /* Inhibited for the monitor the window is on (an animation on it) */
+  reason = "unredirect inhibited";
   window_to_unredirect = meta_window_actor_get_meta_window (window_actor);
+  if (window_to_unredirect &&
+      meta_compositor_is_unredirect_inhibited_for_rect (compositor,
+                                                        &window_to_unredirect->buffer_rect))
+    {
+      window_to_unredirect = NULL;
+      goto out;
+    }
+
+  reason = NULL;
 
 out:
   if (reason != compositor_x11->unredirect_blocked_reason)

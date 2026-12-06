@@ -57,6 +57,14 @@ META_EXPORT
 void meta_enable_unredirect_for_display  (MetaDisplay *display);
 
 META_EXPORT
+void meta_disable_unredirect_for_monitor (MetaDisplay *display,
+                                          int          monitor);
+
+META_EXPORT
+void meta_enable_unredirect_for_monitor  (MetaDisplay *display,
+                                          int          monitor);
+
+META_EXPORT
 void meta_release_held_screen_for_display (MetaDisplay *display);
 
 META_EXPORT
