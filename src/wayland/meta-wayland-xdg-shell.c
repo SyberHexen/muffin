@@ -952,9 +952,15 @@ meta_wayland_xdg_toplevel_post_apply_state (MetaWaylandSurfaceRole  *surface_rol
   window_geometry = meta_wayland_xdg_surface_get_window_geometry (xdg_surface);
   geometry_changed = !meta_rectangle_equal (&old_geometry, &window_geometry);
 
+  /* The first buffer of a window that isn't mapped yet always gives it
+   * its size, even if neither the geometry nor the surface size differ from
+   * the last commit: both may have been set before the buffer (a viewport
+   * destination even stays from an earlier mapping), and the window would
+   * otherwise be shown and placed with no size. */
   if (geometry_changed ||
       pending->derived.surface_size_changed ||
-      pending->has_acked_configure_serial)
+      pending->has_acked_configure_serial ||
+      !window->mapped)
     {
       meta_window_wayland_finish_move_resize (window, window_geometry, pending);
     }
