@@ -1877,6 +1877,16 @@ meta_window_should_be_showing (MetaWindow  *window)
           meta_window_showing_on_its_workspace (window));
 }
 
+/* A Wayland window that maps fullscreen has no floating size or position
+ * yet: it is placed once it leaves fullscreen, with the size its client
+ * then gives it (see meta_window_unmake_fullscreen()). */
+static gboolean
+window_waits_for_floating_placement (MetaWindow *window)
+{
+  return window->client_type == META_WINDOW_CLIENT_TYPE_WAYLAND &&
+         window->fullscreen;
+}
+
 static void
 implement_showing (MetaWindow *window,
                    gboolean    showing)
@@ -1899,7 +1909,8 @@ implement_showing (MetaWindow *window,
        * Force placing windows only when they should be already mapped,
        * see #751887
        */
-      if (!window->placed && client_window_should_be_mapped (window))
+      if (!window->placed && client_window_should_be_mapped (window) &&
+          !window_waits_for_floating_placement (window))
         meta_window_force_placement (window, FALSE);
 
       meta_window_hide (window);
@@ -2598,7 +2609,7 @@ meta_window_show (MetaWindow *window)
         }
     }
 
-  if (!window->placed)
+  if (!window->placed && !window_waits_for_floating_placement (window))
     {
       if (window->monitor &&
           meta_prefs_get_auto_maximize() &&
@@ -3976,6 +3987,24 @@ meta_window_unmake_fullscreen (MetaWindow  *window)
                   "Unfullscreening %s\n", window->desc);
 
       window->fullscreen = FALSE;
+
+      /* Mapped fullscreen, so never placed and without a floating size of
+       * its own: let the client choose its size, and place the window once
+       * it has committed it (meta_window_wayland_finish_move_resize ()). */
+      if (window->client_type == META_WINDOW_CLIENT_TYPE_WAYLAND &&
+          !window->placed)
+        {
+          meta_window_frame_size_changed (window);
+          meta_window_recalc_features (window);
+          set_net_wm_state (window);
+#ifdef HAVE_WAYLAND
+          meta_window_wayland_configure_floating (window);
+#endif
+          meta_display_queue_check_fullscreen (window->display);
+          g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_FULLSCREEN]);
+          return;
+        }
+
       target_rect = window->saved_rect;
 
       meta_window_frame_size_changed (window);
