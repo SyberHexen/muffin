@@ -286,10 +286,16 @@ clutter_stage_cogl_schedule_update (ClutterStageWindow *stage_window,
   if (stage_cogl->update_time != -1)
     return;
 
+  /* Its frame is shown as soon as it's drawn. The presentation time must
+   * be set with the update time: the master clock only updates stages due
+   * by the presentation time it ticks for, and a time left from a missed
+   * frame would keep the stage from ever being updated (the main loop then
+   * runs the master clock without a pause and nothing is drawn). */
   if (sync_delay < 0)
     {
       stage_cogl->update_immediately = TRUE;
       stage_cogl->update_time = g_get_monotonic_time ();
+      stage_cogl->next_presentation_time = stage_cogl->update_time;
       return;
     }
 
@@ -414,6 +420,7 @@ clutter_stage_cogl_get_update_time (ClutterStageWindow *stage_window)
                     "%" G_GINT64_FORMAT "ms.",
                     (now - stage_cogl->next_presentation_time) / 1000);
       stage_cogl->update_time = -1;
+      stage_cogl->next_presentation_time = -1;
     }
 
   ensure_stage_update_time (stage_cogl, now);
