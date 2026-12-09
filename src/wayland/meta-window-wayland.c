@@ -211,6 +211,29 @@ meta_window_wayland_configure (MetaWindowWayland              *wl_window,
     g_list_prepend (wl_window->pending_configurations, configuration);
 }
 
+/* Asks the client of a window that was never placed for its floating state,
+ * leaving the size to it (a 0x0 configure) */
+void
+meta_window_wayland_configure_floating (MetaWindow *window)
+{
+  MetaWindowWayland *wl_window = META_WINDOW_WAYLAND (window);
+  int bounds_width;
+  int bounds_height;
+
+  if (window->unmanaging)
+    return;
+
+  if (!meta_window_calculate_bounds (window, &bounds_width, &bounds_height))
+    {
+      bounds_width = 0;
+      bounds_height = 0;
+    }
+
+  meta_window_wayland_configure (wl_window,
+                                 meta_wayland_window_configuration_new_empty (bounds_width,
+                                                                              bounds_height));
+}
+
 static void
 surface_state_changed (MetaWindow *window)
 {
@@ -1449,6 +1472,16 @@ meta_window_wayland_finish_move_resize (MetaWindow              *window,
         }
     }
 
+  /* A fullscreen window is at its monitor's origin, whatever configuration
+   * the client acked: one sent before the window had a position (mapped
+   * fullscreen) carries none. Mutter constrains such commits instead. */
+  if (window->fullscreen && window->monitor &&
+      !window->fullscreen_monitors.top)
+    {
+      rect.x = window->monitor->rect.x;
+      rect.y = window->monitor->rect.y;
+    }
+
   /* Sizes so far are the client's; a frame Muffin draws is around it */
   if (window->frame)
     {
@@ -1476,6 +1509,13 @@ meta_window_wayland_finish_move_resize (MetaWindow              *window,
   else
     gravity = META_GRAVITY_STATIC;
   meta_window_move_resize_internal (window, flags, gravity, rect);
+
+  /* Mapped fullscreen, then left it: now that the client has committed the
+   * floating size it chose, place the window (see
+   * meta_window_unmake_fullscreen ()). */
+  if (!window->placed && window->mapped &&
+      !window->fullscreen && !META_WINDOW_MAXIMIZED (window))
+    meta_window_force_placement (window, TRUE);
 
   if (is_window_being_resized &&
       meta_grab_op_is_keyboard (window->display->grab_op))
