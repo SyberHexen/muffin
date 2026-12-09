@@ -721,6 +721,30 @@ meta_window_process_placement (MetaWindow        *window,
   *rel_y = y;
 }
 
+/* The monitor a window is placed on: the current one (where the pointer
+ * is) when it is shown for the first time, otherwise its own; a window
+ * placed later (mapped fullscreen, then left it) stays where it was. */
+static MetaLogicalMonitor *
+get_placement_monitor (MetaWindow *window)
+{
+  MetaBackend *backend = meta_get_backend ();
+  MetaMonitorManager *monitor_manager =
+    meta_backend_get_monitor_manager (backend);
+
+  /* Its own; while the monitors are being replaced, its counterpart in the
+   * new setup (as setup_constraint_info () takes) */
+  if (!window->showing_for_first_time && window->monitor)
+    {
+      if (g_list_find (meta_monitor_manager_get_logical_monitors (monitor_manager),
+                       window->monitor))
+        return window->monitor;
+      return meta_window_find_monitor_from_id (window);
+    }
+
+  /* Warning, on X11 this might be a round trip! */
+  return meta_backend_get_current_logical_monitor (backend);
+}
+
 void
 meta_window_place (MetaWindow        *window,
                    int                x,
@@ -730,7 +754,6 @@ meta_window_place (MetaWindow        *window,
                    int               *new_x,
                    int               *new_y)
 {
-  MetaBackend *backend = meta_get_backend ();
   GList *windows = NULL;
   MetaLogicalMonitor *logical_monitor;
   MetaPlacementMode placement_mode;
@@ -883,8 +906,7 @@ meta_window_place (MetaWindow        *window,
       /* Center in the work area of the current monitor */
       MetaRectangle work_area;
 
-      /* Warning, this function is a round trip! */
-      logical_monitor = meta_backend_get_current_logical_monitor (backend);
+      logical_monitor = get_placement_monitor (window);
 
       meta_window_get_work_area_for_logical_monitor (window,
                                                      logical_monitor,
@@ -926,8 +948,7 @@ meta_window_place (MetaWindow        *window,
     g_slist_free (all_windows);
   }
 
-  /* Warning, on X11 this might be a round trip! */
-  logical_monitor = meta_backend_get_current_logical_monitor (backend);
+  logical_monitor = get_placement_monitor (window);
 
   /* Maximize windows if they are too big for their work area (bit of
    * a hack here). Assume undecorated windows probably don't intend to
