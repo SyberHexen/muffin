@@ -649,7 +649,11 @@ meta_window_wayland_update_main_monitor (MetaWindow                   *window,
       }
   }
 
-  if (window->rect.width == 0 || window->rect.height == 0)
+  /* Neither an empty window nor one that isn't placed yet has a position
+   * of its own (a constraint pass may have given it a 1x1 rect at 0,0):
+   * keep the monitor it was created on. */
+  if (window->rect.width == 0 || window->rect.height == 0 ||
+      !window->placed)
     {
       window->monitor = meta_window_find_monitor_from_id (window);
       return;

@@ -427,6 +427,21 @@ setup_constraint_info (ConstraintInfo      *info,
                                                                 &parent_rect);
         }
     }
+  else if (window->client_type == META_WINDOW_CLIENT_TYPE_WAYLAND &&
+           !window->placed && window->monitor)
+    {
+      /* A Wayland window that isn't placed yet has no position of its own:
+       * constrain it on its monitor (the one it is placed on, see
+       * meta_window_constructed()), not the one at its 0,0 origin. While the
+       * monitors are being replaced, before the window is moved to its new
+       * one (meta_window_update_for_monitors_changed ()), its monitor is one
+       * of the old setup, still there: its counterpart in the new one. */
+      if (g_list_find (meta_monitor_manager_get_logical_monitors (monitor_manager),
+                       window->monitor))
+        logical_monitor = window->monitor;
+      else
+        logical_monitor = meta_window_find_monitor_from_id (window);
+    }
   else
     {
       logical_monitor =

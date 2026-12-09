@@ -4412,6 +4412,23 @@ meta_window_update_for_monitors_changed (MetaWindow *window)
         window->tile_monitor_number = -1;
     }
 
+  /* A Wayland window that isn't placed yet is constrained on its monitor,
+   * not by its position (setup_constraint_info ()): it takes its monitor in
+   * the new setup first (meta_window_wayland_update_main_monitor ()), with
+   * the monitor events, then is moved and fitted to it if it is shown (a
+   * fullscreen one, or one waiting for its floating size); one not shown
+   * yet has no position to carry over. */
+  if (window->client_type == META_WINDOW_CLIENT_TYPE_WAYLAND && !window->placed)
+    {
+      meta_window_update_monitor (window, META_WINDOW_UPDATE_MONITOR_FLAGS_FORCE);
+      if (new && old && window->mapped)
+        meta_window_move_between_rects (window,
+                                        META_MOVE_RESIZE_FORCE_UPDATE_MONITOR,
+                                        &old->rect,
+                                        &new->rect);
+      goto out;
+    }
+
   if (new && old)
     {
       /* This will eventually reach meta_window_update_monitor that
@@ -4793,9 +4810,23 @@ meta_window_move_to_monitor (MetaWindow  *window,
                              int          monitor)
 {
   MetaRectangle old_area, new_area;
+  MetaBackend *backend = meta_get_backend ();
+  MetaMonitorManager *monitor_manager =
+    meta_backend_get_monitor_manager (backend);
+  MetaLogicalMonitor *new_monitor;
 
   if (window->tile_mode != META_TILE_NONE)
     window->tile_monitor_number = monitor;
+
+  /* The monitor asked for is the window's from now on: a window that isn't
+   * placed yet keeps its preferred monitor while it is moved (see
+   * meta_window_wayland_update_main_monitor ()), as a client asking to be
+   * fullscreen on a given output does before its first buffer. */
+  new_monitor =
+    meta_monitor_manager_get_logical_monitor_from_number (monitor_manager,
+                                                          monitor);
+  if (new_monitor != NULL)
+    window->preferred_output_winsys_id = new_monitor->winsys_id;
 
   meta_window_get_work_area_for_monitor (window,
                                          window->monitor->number,
