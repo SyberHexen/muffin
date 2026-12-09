@@ -427,6 +427,14 @@ setup_constraint_info (ConstraintInfo      *info,
                                                                 &parent_rect);
         }
     }
+  else if (window->client_type == META_WINDOW_CLIENT_TYPE_WAYLAND &&
+           !window->placed && window->monitor)
+    {
+      /* A Wayland window that isn't placed yet has no position of its own:
+       * constrain it on its monitor (the one it is placed on, see
+       * meta_window_constructed()), not the one at its 0,0 origin. */
+      logical_monitor = window->monitor;
+    }
   else
     {
       logical_monitor =
