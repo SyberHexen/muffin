@@ -59,6 +59,10 @@ void meta_wayland_color_management_update_fullscreen (GHashTable *fullscreen_win
 
 gboolean meta_wayland_color_management_is_auto_switched (const char *connector);
 
+gboolean meta_wayland_color_management_color_mode_chosen (const char *connector);
+
+void meta_wayland_color_management_color_mode_unchosen (const char *connector);
+
 /* Drop the color management objects of a surface being destroyed */
 void meta_wayland_color_management_surface_destroyed (MetaWaylandSurface *surface);
 

@@ -1112,6 +1112,8 @@ meta_monitor_manager_finalize (GObject *object)
   MetaMonitorManager *manager = META_MONITOR_MANAGER (object);
 
   g_list_free_full (manager->logical_monitors, g_object_unref);
+  g_clear_pointer (&manager->color_mode_chosen, g_ptr_array_unref);
+  g_clear_pointer (&manager->color_mode_released, g_ptr_array_unref);
 
   g_clear_signal_handler (&manager->experimental_features_changed_handler_id,
                           manager->backend);
@@ -1541,11 +1543,30 @@ restore_previous_experimental_config (MetaMonitorManager *manager,
                             manager->experimental_features_changed_handler_id);
 }
 
+/* The color modes the user chose (see handle_apply_monitors_config ()):
+ * kept, or HDR passthrough's again when the configuration is reverted */
+static void
+settle_color_modes_chosen (MetaMonitorManager *manager,
+                           gboolean            kept)
+{
+  if (!manager->color_mode_released)
+    return;
+
+#ifdef HAVE_WAYLAND
+  for (unsigned int i = 0; !kept && i < manager->color_mode_released->len; i++)
+    meta_wayland_color_management_color_mode_unchosen (
+      g_ptr_array_index (manager->color_mode_released, i));
+#endif
+  g_ptr_array_set_size (manager->color_mode_released, 0);
+}
+
 static void
 restore_previous_config (MetaMonitorManager *manager)
 {
   MetaMonitorsConfig *previous_config;
   GError *error = NULL;
+
+  settle_color_modes_chosen (manager, FALSE);
 
   previous_config =
     meta_monitor_config_manager_pop_previous (manager->config_manager);
@@ -1597,6 +1618,8 @@ save_config_timeout (gpointer user_data)
 static void
 cancel_persistent_confirmation (MetaMonitorManager *manager)
 {
+  /* superseded by another configuration, or reset: what it chose stays */
+  settle_color_modes_chosen (manager, TRUE);
   g_clear_handle_id (&manager->persistent_timeout_id, g_source_remove);
 }
 
@@ -2307,6 +2330,26 @@ create_monitor_config_from_variant (MetaMonitorManager *manager,
                        "Color mode %u requested but unsupported", color_mode);
           return NULL;
         }
+      /* chosen by the user, along with automatic switching (as the display
+       * settings send it) or other than now, not echoed back: no longer HDR
+       * passthrough's to switch back, once applied
+       * (meta_monitor_manager_handle_apply_monitors_config ()) */
+      if (g_variant_lookup (properties_variant, "hdr-auto-switch", "b", NULL) ||
+          color_mode != meta_monitor_get_requested_color_mode (monitor))
+        {
+          if (!manager->color_mode_chosen)
+            manager->color_mode_chosen = g_ptr_array_new_with_free_func (g_free);
+          g_ptr_array_add (manager->color_mode_chosen, g_strdup (connector));
+        }
+#ifdef HAVE_WAYLAND
+      /* the BT.2100 HDR passthrough switched to echoed back: as when not
+       * sent (below), not stored */
+      else if (meta_is_wayland_compositor () &&
+               meta_wayland_color_management_is_auto_switched (connector))
+        {
+          color_mode = META_OUTPUT_COLOR_MODE_DEFAULT;
+        }
+#endif
     }
   else
     {
@@ -2638,6 +2681,10 @@ meta_monitor_manager_handle_apply_monitors_config (MetaDBusDisplayConfig *skelet
   GError *error = NULL;
   float max_scale = 1.0f;
 
+  /* filled while the request is read (create_monitor_config_from_variant ()) */
+  if (manager->color_mode_chosen)
+    g_ptr_array_set_size (manager->color_mode_chosen, 0);
+
   if (serial != manager->serial)
     {
       g_dbus_method_invocation_return_error (invocation, G_DBUS_ERROR,
@@ -2790,6 +2837,32 @@ meta_monitor_manager_handle_apply_monitors_config (MetaDBusDisplayConfig *skelet
       return TRUE;
     }
 
+  /* Color modes the user chose, applied: passthrough lets go of them, for
+   * good once the configuration is kept */
+  if (manager->color_mode_chosen && method != META_MONITORS_CONFIG_METHOD_VERIFY)
+    {
+      unsigned int i;
+
+      for (i = 0; i < manager->color_mode_chosen->len; i++)
+        {
+          const char *connector = g_ptr_array_index (manager->color_mode_chosen, i);
+
+#ifdef HAVE_WAYLAND
+          if (meta_is_wayland_compositor () &&
+              meta_wayland_color_management_color_mode_chosen (connector) &&
+              method == META_MONITORS_CONFIG_METHOD_PERSISTENT)
+            {
+              if (!manager->color_mode_released)
+                manager->color_mode_released =
+                  g_ptr_array_new_with_free_func (g_free);
+              g_ptr_array_add (manager->color_mode_released, g_strdup (connector));
+            }
+#endif
+        }
+    }
+  if (manager->color_mode_chosen)
+    g_ptr_array_set_size (manager->color_mode_chosen, 0);
+
   if (method == META_MONITORS_CONFIG_METHOD_PERSISTENT)
     request_persistent_confirmation (manager);
 
@@ -2808,9 +2881,14 @@ confirm_configuration (MetaMonitorManager *manager,
                        gboolean            confirmed)
 {
   if (confirmed)
-    meta_monitor_config_manager_save_current (manager->config_manager);
+    {
+      settle_color_modes_chosen (manager, TRUE);
+      meta_monitor_config_manager_save_current (manager->config_manager);
+    }
   else
-    restore_previous_config (manager);
+    {
+      restore_previous_config (manager);
+    }
 }
 
 void
@@ -2823,6 +2901,9 @@ meta_monitor_manager_confirm_configuration (MetaMonitorManager *manager,
       return;
     }
 
+  /* kept or given back to HDR passthrough before the cancel, which takes
+   * what is pending as kept */
+  settle_color_modes_chosen (manager, ok);
   cancel_persistent_confirmation (manager);
   confirm_configuration (manager, ok);
 }
