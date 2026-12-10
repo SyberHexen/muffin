@@ -105,6 +105,12 @@ struct _MetaWaylandLayerSurface
   gboolean has_sent_configure;
 
   gulong output_destroyed_handler_id;
+
+  /* Without a bound output: the monitor the compositor chose when the
+   * surface was created (get_current_monitor_winsys_id ()), 0 for none. Not
+   * an output binding, so the surface isn't closed with it but falls back
+   * to the primary monitor, as when there was no choice. */
+  uint64_t chosen_winsys_id;
 };
 
 G_DEFINE_TYPE (MetaWaylandLayerSurface, meta_wayland_layer_surface,
@@ -330,19 +336,39 @@ get_strut_side_for_state (const MetaWaylandLayerSurfaceState *state)
     }
 }
 
-/* The monitor this surface is placed on: its bound output's, or the primary
- * monitor when it bound none - binding an output is optional. */
+/* The monitor this surface is placed on: its bound output's; when it bound
+ * none (binding an output is optional), the monitor the compositor chose
+ * when it was created (chosen_winsys_id) while that is still there, else
+ * the primary monitor. */
 static MetaLogicalMonitor *
 get_layer_surface_logical_monitor (MetaWaylandLayerSurface *layer_surface)
 {
   MetaBackend *backend;
   MetaMonitorManager *monitor_manager;
+  GList *l;
 
   if (layer_surface->output && layer_surface->output->logical_monitor)
     return layer_surface->output->logical_monitor;
 
   backend = meta_get_backend ();
   monitor_manager = meta_backend_get_monitor_manager (backend);
+
+  /* A wallpaper (BACKGROUND) gets no chosen monitor: an unbound one is on
+   * the primary monitor and in the compositor's background list without a
+   * monitor index (compositor.c), as wallpapers were before monitors were
+   * chosen */
+  if (!layer_surface->output && layer_surface->chosen_winsys_id &&
+      layer_surface->current.layer != META_LAYER_SHELL_LAYER_BACKGROUND)
+    {
+      for (l = meta_monitor_manager_get_logical_monitors (monitor_manager); l; l = l->next)
+        {
+          MetaLogicalMonitor *logical_monitor = l->data;
+
+          if (logical_monitor->winsys_id == layer_surface->chosen_winsys_id)
+            return logical_monitor;
+        }
+    }
+
   return meta_monitor_manager_get_primary_logical_monitor (monitor_manager);
 }
 
@@ -475,27 +501,15 @@ get_layer_surface_bounds (MetaWaylandLayerSurface      *layer_surface,
 
   surface = meta_wayland_surface_role_get_surface (META_WAYLAND_SURFACE_ROLE (layer_surface));
 
-  if (layer_surface->output && layer_surface->output->logical_monitor)
+  logical_monitor = get_layer_surface_logical_monitor (layer_surface);
+  if (logical_monitor)
     {
-      logical_monitor = layer_surface->output->logical_monitor;
       monitor_rect = logical_monitor->rect;
     }
   else
     {
-      MetaBackend *backend = meta_get_backend ();
-      MetaMonitorManager *monitor_manager = meta_backend_get_monitor_manager (backend);
-      MetaLogicalMonitor *primary = meta_monitor_manager_get_primary_logical_monitor (monitor_manager);
-
-      if (primary)
-        {
-          logical_monitor = primary;
-          monitor_rect = primary->rect;
-        }
-      else
-        {
-          monitor_rect.width = 1920;
-          monitor_rect.height = 1080;
-        }
+      monitor_rect.width = 1920;
+      monitor_rect.height = 1080;
     }
 
   *output_rect = monitor_rect;
@@ -2207,6 +2221,20 @@ meta_wayland_layer_surface_reserves_space (MetaWaylandLayerSurface *layer_surfac
 }
 
 /* Layer shell protocol implementation */
+/* The monitor a layer surface goes on when its client leaves the choice to
+ * the compositor: "generally the one the user most recently interacted
+ * with" (wlr-layer-shell), the one with the pointer, as sway and KWin pick
+ * the active output.  A drop-down terminal then comes down on the monitor
+ * it is called on. */
+static uint64_t
+get_current_monitor_winsys_id (void)
+{
+  MetaLogicalMonitor *logical_monitor =
+    meta_backend_get_current_logical_monitor (meta_get_backend ());
+
+  return logical_monitor ? logical_monitor->winsys_id : 0;
+}
+
 static void
 layer_shell_get_layer_surface (struct wl_client   *client,
                                struct wl_resource *resource,
@@ -2268,6 +2296,8 @@ layer_shell_get_layer_surface (struct wl_client   *client,
     }
 
   layer_surface = META_WAYLAND_LAYER_SURFACE (surface->role);
+  if (!output && layer != META_LAYER_SHELL_LAYER_BACKGROUND)
+    layer_surface->chosen_winsys_id = get_current_monitor_winsys_id ();
 
   layer_surface->resource =
     wl_resource_create (client,
@@ -2288,11 +2318,19 @@ layer_shell_get_layer_surface (struct wl_client   *client,
     meta_wayland_layer_shell_ensure_signal_connected (layer_shell);
   }
 
-  meta_topic (META_DEBUG_LAYER_SHELL,
-              "Layer surface created: namespace=%s layer=%d output=%s\n",
-              namespace ? namespace : "(null)",
-              layer,
-              layer_surface_output_name (output));
+  if (meta_is_verbose ())
+    {
+      MetaLogicalMonitor *chosen = layer_surface->chosen_winsys_id ?
+        get_layer_surface_logical_monitor (layer_surface) : NULL;
+      GList *monitors = chosen ? meta_logical_monitor_get_monitors (chosen) : NULL;
+
+      meta_topic (META_DEBUG_LAYER_SHELL,
+                  "Layer surface created: namespace=%s layer=%d output=%s chosen=%s\n",
+                  namespace ? namespace : "(null)",
+                  layer,
+                  layer_surface_output_name (output),
+                  monitors ? meta_monitor_get_connector (monitors->data) : "(none)");
+    }
 
   /* Now that the surface's output is known, advertise its scale -- before the
    * initial configure, so the client renders at the right scale from its very
@@ -2478,6 +2516,25 @@ meta_wayland_layer_shell_update_struts (MetaWaylandCompositor *compositor)
   g_slist_free_full (struts, g_free);
 }
 
+/* Whether a monitor with @winsys_id is still there */
+static gboolean
+chosen_monitor_exists (uint64_t winsys_id)
+{
+  MetaMonitorManager *monitor_manager =
+    meta_backend_get_monitor_manager (meta_get_backend ());
+  GList *l;
+
+  for (l = meta_monitor_manager_get_logical_monitors (monitor_manager); l; l = l->next)
+    {
+      MetaLogicalMonitor *logical_monitor = l->data;
+
+      if (logical_monitor->winsys_id == winsys_id)
+        return TRUE;
+    }
+
+  return FALSE;
+}
+
 /* @output_resized distinguishes the two reasons a layer surface's bounds can
  * move: a workarea change (a panel's exclusive zone appearing or going away),
  * or the output itself changing size (a monitor rescale or mode change). A
@@ -2507,6 +2564,26 @@ reconfigure_layer_surfaces (MetaWaylandCompositor *compositor,
         {
           meta_wayland_layer_surface_close (layer_surface);
           continue;
+        }
+
+      /* An unbound surface whose chosen monitor went away stays on the
+       * fallback (the primary monitor) rather than jumping back when one
+       * with the same id returns, and is told the scale of the monitor it
+       * is on now */
+      if (!layer_surface->output && output_resized)
+        {
+          MetaWaylandSurface *surface =
+            meta_wayland_surface_role_get_surface (META_WAYLAND_SURFACE_ROLE (layer_surface));
+          MetaLogicalMonitor *logical_monitor =
+            get_layer_surface_logical_monitor (layer_surface);
+
+          if (layer_surface->chosen_winsys_id && logical_monitor &&
+              !chosen_monitor_exists (layer_surface->chosen_winsys_id))
+            layer_surface->chosen_winsys_id = 0;
+
+          if (surface && logical_monitor)
+            meta_wayland_surface_send_preferred_scale (
+              surface, meta_logical_monitor_get_scale (logical_monitor));
         }
 
       if (layer_surface->mapped &&
