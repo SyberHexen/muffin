@@ -457,6 +457,12 @@ xdg_toplevel_set_maximized (struct wl_client   *client,
 
   was_maximized = META_WINDOW_MAXIMIZED (window);
 
+  /* Maximized before it was shown: placed now, but the client never chose
+   * a floating size, which it is asked for when it is unmaximized
+   * (meta_window_unmaximize ()) */
+  if (!window->placed)
+    window->floating_size_unknown = TRUE;
+
   meta_window_force_placement (window, TRUE);
 
   /* If the window has not yet completed a configure-ack-commit cycle its

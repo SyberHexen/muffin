@@ -238,6 +238,9 @@ struct _MetaWindow
   /* Whether we have to maximize/minimize after placement */
   guint maximize_horizontally_after_placement : 1;
   guint maximize_vertically_after_placement : 1;
+  /* A Wayland window maximized before it was shown: its client never chose
+   * a floating size, so the unmaximized size and position are made up */
+  guint floating_size_unknown : 1;
   guint minimize_after_placement : 1;
   guint move_after_placement : 1;
 
