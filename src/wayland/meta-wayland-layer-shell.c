@@ -1212,6 +1212,43 @@ meta_wayland_layer_shell_get_exclusive_focus_surface (MetaWaylandCompositor *com
   return meta_wayland_surface_role_get_surface (META_WAYLAND_SURFACE_ROLE (best));
 }
 
+/* A surface above the windows that takes keyboard input gets it when it
+ * maps, as KWin activates such a surface (Workspace::addWaylandWindow ()) and
+ * sway focuses it: a launcher or a drop-down terminal is typed into right
+ * away.  An ON_DEMAND surface keeps it only until the user clicks elsewhere;
+ * an EXCLUSIVE one is handled by sync_keyboard_focus (), and while one is
+ * mapped nothing else may take the keyboard. */
+static void
+focus_on_map (MetaWaylandLayerSurface *layer_surface)
+{
+  MetaWaylandSurface *surface =
+    meta_wayland_surface_role_get_surface (META_WAYLAND_SURFACE_ROLE (layer_surface));
+  MetaDisplay *display = meta_get_display ();
+  MetaWindow *window;
+
+  if (layer_surface->current.keyboard_interactivity !=
+      ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND)
+    return;
+
+  if (layer_surface->current.layer != META_LAYER_SHELL_LAYER_TOP &&
+      layer_surface->current.layer != META_LAYER_SHELL_LAYER_OVERLAY)
+    return;
+
+  if (meta_wayland_layer_shell_get_exclusive_focus_surface (surface->compositor))
+    return;
+
+  window = meta_wayland_surface_get_window (surface);
+  if (!window || !display)
+    return;
+
+  meta_topic (META_DEBUG_LAYER_SHELL,
+              "Keyboard focus -> %s, mapped\n",
+              layer_surface_name (layer_surface));
+
+  /* As a window, like a click on it (default_grab_button ()) */
+  meta_window_focus (window, meta_display_get_current_time_roundtrip (display));
+}
+
 /* Reconcile keyboard focus with layer-shell state: grant focus to the
  * exclusive surface if one exists; otherwise, if focus is stuck on (or was
  * lost with) a layer surface that no longer wants it, return focus to the
@@ -1572,6 +1609,8 @@ meta_wayland_layer_surface_apply_state (MetaWaylandSurfaceRole  *surface_role,
 
           emit_layer_surface_signal (layer_surface, surface,
                                      LAYER_SHELL_SIGNAL_LAYER_SURFACE_MAPPED);
+
+          focus_on_map (layer_surface);
         }
       else
         {
