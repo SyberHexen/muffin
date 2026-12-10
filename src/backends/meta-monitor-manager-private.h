@@ -140,6 +140,12 @@ struct _MetaMonitorManager
 
   int persistent_timeout_id;
 
+  /* Connectors an ApplyMonitorsConfig being handled chooses the color mode
+   * of, and the ones HDR passthrough let go of for a configuration still to
+   * be kept or reverted (see meta_wayland_color_management_color_mode_chosen ()) */
+  GPtrArray *color_mode_chosen;
+  GPtrArray *color_mode_released;
+
   MetaMonitorConfigManager *config_manager;
 
   GnomePnpIds *pnp_ids;

@@ -1639,6 +1639,25 @@ meta_wayland_color_management_is_auto_switched (const char *connector)
          g_hash_table_contains (passthrough.switched, connector);
 }
 
+/* The user chose the color mode of the output on @connector (applied): one
+ * HDR passthrough switched it to is the user's now, not switched back.
+ * Returns whether passthrough had switched it. */
+gboolean
+meta_wayland_color_management_color_mode_chosen (const char *connector)
+{
+  return passthrough.switched &&
+         g_hash_table_remove (passthrough.switched, connector);
+}
+
+/* The configuration the user chose the color mode in was reverted: the
+ * output is HDR passthrough's again */
+void
+meta_wayland_color_management_color_mode_unchosen (const char *connector)
+{
+  if (passthrough.switched)
+    g_hash_table_add (passthrough.switched, g_strdup (connector));
+}
+
 void
 meta_wayland_color_management_update_fullscreen (GHashTable *fullscreen_windows)
 {
