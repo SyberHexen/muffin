@@ -47,6 +47,11 @@ struct _MetaVirtualInputDeviceNative
   ClutterInputDevice *device;
   MetaSeatNative *seat;
   int button_count[KEY_CNT];
+
+  /* keyval -> the key and level it was pressed with + 1, for its release
+   * (a shortcut's keyval may come from another layout only while its
+   * modifier is down, see pick_keycode_for_keyval ()) */
+  GHashTable *pressed_keyvals;
 };
 
 G_DEFINE_TYPE (MetaVirtualInputDeviceNative,
@@ -254,6 +259,43 @@ meta_virtual_input_device_native_notify_button (ClutterVirtualInputDevice *virtu
                                   button_state);
 }
 
+static void apply_level_modifiers (ClutterVirtualInputDevice *virtual_device,
+                                   uint64_t                   time_us,
+                                   uint32_t                   level,
+                                   uint32_t                   key_state);
+
+/* Forgets the keyvals pressed on a key (@evcode, or all if 0) that isn't
+ * held anymore, letting go of the Shift or AltGr they were pressed with */
+static void
+forget_pressed_keyvals (MetaVirtualInputDeviceNative *virtual_evdev,
+                        uint64_t                      time_us,
+                        uint32_t                      evcode)
+{
+  ClutterVirtualInputDevice *virtual_device =
+    CLUTTER_VIRTUAL_INPUT_DEVICE (virtual_evdev);
+  GHashTableIter iter;
+  gpointer value;
+
+  if (!virtual_evdev->pressed_keyvals)
+    return;
+
+  g_hash_table_iter_init (&iter, virtual_evdev->pressed_keyvals);
+  while (g_hash_table_iter_next (&iter, NULL, &value))
+    {
+      /* stored: (xkb keycode << 8 | level) + 1; xkb keycodes are evcodes + 8 */
+      guint keycode = (GPOINTER_TO_UINT (value) - 1) >> 8;
+      guint level = (GPOINTER_TO_UINT (value) - 1) & 0xff;
+
+      if (evcode && keycode != evcode + 8)
+        continue;
+
+      g_hash_table_iter_remove (&iter);
+      if (level > 0 && virtual_evdev->device)
+        apply_level_modifiers (virtual_device, time_us, level,
+                               CLUTTER_KEY_STATE_RELEASED);
+    }
+}
+
 static void
 meta_virtual_input_device_native_notify_key (ClutterVirtualInputDevice *virtual_device,
                                              uint64_t                   time_us,
@@ -284,6 +326,10 @@ meta_virtual_input_device_native_notify_key (ClutterVirtualInputDevice *virtual_
       return;
     }
 
+  /* A keyval pressed on this key isn't held anymore */
+  if (!key_state)
+    forget_pressed_keyvals (virtual_evdev, time_us, key);
+
   meta_topic (META_DEBUG_INPUT,
               "Emitting virtual key-%s of key 0x%x (device %p)\n",
               key_state == CLUTTER_KEY_STATE_PRESSED ? "press" : "release",
@@ -298,32 +344,24 @@ meta_virtual_input_device_native_notify_key (ClutterVirtualInputDevice *virtual_
 }
 
 static gboolean
-pick_keycode_for_keyval_in_current_group (ClutterVirtualInputDevice *virtual_device,
-                                          guint                      keyval,
-                                          guint                     *keycode_out,
-                                          guint                     *level_out)
+pick_keycode_for_keyval_in_layout (struct xkb_keymap *xkb_keymap,
+                                   xkb_layout_index_t layout,
+                                   gint               max_levels,
+                                   guint              keyval,
+                                   guint             *keycode_out,
+                                   guint             *level_out)
 {
-  MetaVirtualInputDeviceNative *virtual_evdev =
-    META_VIRTUAL_INPUT_DEVICE_NATIVE (virtual_device);
-  ClutterBackend *backend;
-  ClutterKeymap *keymap;
-  struct xkb_keymap *xkb_keymap;
-  struct xkb_state  *state;
-  guint keycode, layout;
   xkb_keycode_t min_keycode, max_keycode;
+  guint keycode;
 
-  backend = clutter_get_default_backend ();
-  keymap = clutter_seat_get_keymap (clutter_backend_get_default_seat (backend));
-  xkb_keymap = meta_keymap_native_get_keyboard_map (META_KEYMAP_NATIVE (keymap));
-  state = virtual_evdev->seat->xkb;
-
-  layout = xkb_state_serialize_layout (state, XKB_STATE_LAYOUT_EFFECTIVE);
   min_keycode = xkb_keymap_min_keycode (xkb_keymap);
   max_keycode = xkb_keymap_max_keycode (xkb_keymap);
-  for (keycode = min_keycode; keycode < max_keycode; keycode++)
+  for (keycode = min_keycode; keycode <= max_keycode; keycode++)
     {
       gint num_levels, level;
       num_levels = xkb_keymap_num_levels_for_key (xkb_keymap, keycode, layout);
+      if (max_levels > 0)
+        num_levels = MIN (num_levels, max_levels);
       for (level = 0; level < num_levels; level++)
         {
           const xkb_keysym_t *syms;
@@ -341,6 +379,126 @@ pick_keycode_for_keyval_in_current_group (ClutterVirtualInputDevice *virtual_dev
             }
         }
     }
+
+  return FALSE;
+}
+
+/* Whether a key of another layout can type a shortcut in @layout: not if
+ * @layout itself has a Latin letter or another ASCII character there, which
+ * applications would match instead (Ctrl+W on an AZERTY key that is Z) */
+static gboolean
+key_free_in_layout (struct xkb_keymap *xkb_keymap,
+                    xkb_layout_index_t layout,
+                    xkb_keycode_t      keycode)
+{
+  const xkb_keysym_t *syms;
+  int num_syms, i;
+
+  num_syms = xkb_keymap_key_get_syms_by_level (xkb_keymap, keycode, layout,
+                                               0, &syms);
+  for (i = 0; i < num_syms; i++)
+    {
+      if (syms[i] >= 0x20 && syms[i] <= 0x7e)
+        return FALSE;
+    }
+
+  return TRUE;
+}
+
+/* The US layout, for the place of a Latin letter no loaded layout has */
+static struct xkb_keymap *
+get_us_keymap (void)
+{
+  static struct xkb_keymap *us_keymap;
+  static gboolean tried;
+
+  /* compiled once: not again if it failed */
+  if (!tried)
+    {
+      /* evdev keycodes, as the session's keymap (meta-keymap-native.c) */
+      struct xkb_rule_names names = { .rules = "evdev", .model = "pc105",
+                                      .layout = "us", .options = "" };
+      struct xkb_context *context =
+        xkb_context_new (XKB_CONTEXT_NO_ENVIRONMENT_NAMES);
+
+      tried = TRUE;
+      if (context)
+        {
+          us_keymap = xkb_keymap_new_from_names (context, &names,
+                                                 XKB_KEYMAP_COMPILE_NO_FLAGS);
+          xkb_context_unref (context);
+        }
+    }
+
+  return us_keymap;
+}
+
+/* The key typing @keyval: in the current layout. For a shortcut (Ctrl, Alt
+ * or Super down) also in another layout, else at a Latin letter's place in
+ * the US layout, as from a real keyboard: Ctrl+V with a Russian layout,
+ * which applications match by the Latin layout's key. Text isn't typed from
+ * another layout: it would come out in the current one's letters. */
+static gboolean
+pick_keycode_for_keyval (ClutterVirtualInputDevice *virtual_device,
+                         gboolean                   allow_other_layouts,
+                         guint                      keyval,
+                         guint                     *keycode_out,
+                         guint                     *level_out)
+{
+  MetaVirtualInputDeviceNative *virtual_evdev =
+    META_VIRTUAL_INPUT_DEVICE_NATIVE (virtual_device);
+  ClutterBackend *backend;
+  ClutterKeymap *keymap;
+  struct xkb_keymap *xkb_keymap;
+  struct xkb_keymap *us_keymap;
+  struct xkb_state  *state;
+  xkb_layout_index_t layout, other, num_layouts;
+
+  backend = clutter_get_default_backend ();
+  keymap = clutter_seat_get_keymap (clutter_backend_get_default_seat (backend));
+  xkb_keymap = meta_keymap_native_get_keyboard_map (META_KEYMAP_NATIVE (keymap));
+  state = virtual_evdev->seat->xkb;
+
+  layout = xkb_state_serialize_layout (state, XKB_STATE_LAYOUT_EFFECTIVE);
+
+  /* The current layout's key for it, as a real keyboard types it */
+  if (pick_keycode_for_keyval_in_layout (xkb_keymap, layout, 0, keyval,
+                                         keycode_out, level_out))
+    return TRUE;
+
+  /* Other layouts for shortcuts only (Ctrl, Alt or Super down) */
+  if (!allow_other_layouts ||
+      (xkb_state_mod_name_is_active (state, XKB_MOD_NAME_CTRL,
+                                     XKB_STATE_MODS_EFFECTIVE) <= 0 &&
+       xkb_state_mod_name_is_active (state, XKB_MOD_NAME_ALT,
+                                     XKB_STATE_MODS_EFFECTIVE) <= 0 &&
+       xkb_state_mod_name_is_active (state, XKB_MOD_NAME_LOGO,
+                                     XKB_STATE_MODS_EFFECTIVE) <= 0))
+    return FALSE;
+
+  /* From another layout only plain or shifted: the AltGr key the third
+   * level needs is the current layout's, which may not have one */
+  num_layouts = xkb_keymap_num_layouts (xkb_keymap);
+  for (other = 0; other < num_layouts; other++)
+    {
+      if (other != layout &&
+          pick_keycode_for_keyval_in_layout (xkb_keymap, other, 2, keyval,
+                                             keycode_out, level_out) &&
+          key_free_in_layout (xkb_keymap, layout, *keycode_out))
+        return TRUE;
+    }
+
+  /* The keycodes are the same evdev ones in every keymap */
+  if (!((keyval >= XKB_KEY_a && keyval <= XKB_KEY_z) ||
+        (keyval >= XKB_KEY_A && keyval <= XKB_KEY_Z)))
+    return FALSE;
+
+  us_keymap = get_us_keymap ();
+  if (us_keymap &&
+      pick_keycode_for_keyval_in_layout (us_keymap, 0, 2, keyval,
+                                         keycode_out, level_out) &&
+      key_free_in_layout (xkb_keymap, layout, *keycode_out))
+    return TRUE;
 
   return FALSE;
 }
@@ -372,8 +530,9 @@ apply_level_modifiers (ClutterVirtualInputDevice *virtual_device,
       return;
     }
 
-  if (!pick_keycode_for_keyval_in_current_group (virtual_device, keysym,
-                                                 &keycode, NULL))
+  /* the current layout's: one of another layout is another key here */
+  if (!pick_keycode_for_keyval (virtual_device, FALSE, keysym,
+                                &keycode, NULL))
     return;
 
   clutter_input_device_keycode_to_evdev (virtual_evdev->device,
@@ -402,16 +561,39 @@ meta_virtual_input_device_native_notify_keyval (ClutterVirtualInputDevice *virtu
     META_VIRTUAL_INPUT_DEVICE_NATIVE (virtual_device);
   int key_count;
   guint keycode = 0, level = 0, evcode = 0;
+  gpointer pressed = NULL;
 
   g_return_if_fail (virtual_evdev->device != NULL);
 
   if (time_us == CLUTTER_CURRENT_TIME)
     time_us = g_get_monotonic_time ();
 
-  if (!pick_keycode_for_keyval_in_current_group (virtual_device,
-                                                 keyval, &keycode, &level))
+  /* A keyval held (pressed again, or released) keeps its key, while that
+   * key is down (it may have been released by its keycode) */
+  if (g_hash_table_lookup_extended (virtual_evdev->pressed_keyvals,
+                                    GUINT_TO_POINTER (keyval), NULL,
+                                    (gpointer *) &pressed))
     {
-      g_warning ("No keycode found for keyval %x in current group", keyval);
+      guint held_evcode = 0;
+
+      keycode = (GPOINTER_TO_UINT (pressed) - 1) >> 8;
+      level = (GPOINTER_TO_UINT (pressed) - 1) & 0xff;
+      clutter_input_device_keycode_to_evdev (virtual_evdev->device,
+                                             keycode, &held_evcode);
+      if (key_state && (held_evcode >= KEY_CNT ||
+                        virtual_evdev->button_count[held_evcode] <= 0))
+        {
+          g_hash_table_remove (virtual_evdev->pressed_keyvals,
+                               GUINT_TO_POINTER (keyval));
+          pressed = NULL;
+        }
+    }
+
+  if (!pressed &&
+      !pick_keycode_for_keyval (virtual_device, TRUE,
+                                keyval, &keycode, &level))
+    {
+      g_warning ("No keycode found for keyval %x", keyval);
       return;
     }
 
@@ -440,7 +622,12 @@ meta_virtual_input_device_native_notify_keyval (ClutterVirtualInputDevice *virtu
               evcode, level, key_count, virtual_device);
 
   if (key_state)
-    apply_level_modifiers (virtual_device, time_us, level, key_state);
+    {
+      apply_level_modifiers (virtual_device, time_us, level, key_state);
+      g_hash_table_insert (virtual_evdev->pressed_keyvals,
+                           GUINT_TO_POINTER (keyval),
+                           GUINT_TO_POINTER (((keycode << 8) | level) + 1));
+    }
 
   meta_seat_native_notify_key (virtual_evdev->seat,
                                virtual_evdev->device,
@@ -450,7 +637,13 @@ meta_virtual_input_device_native_notify_keyval (ClutterVirtualInputDevice *virtu
                                TRUE);
 
   if (!key_state)
-    apply_level_modifiers (virtual_device, time_us, level, key_state);
+    {
+      /* no keyval is held on that key anymore */
+      g_hash_table_remove (virtual_evdev->pressed_keyvals,
+                           GUINT_TO_POINTER (keyval));
+      forget_pressed_keyvals (virtual_evdev, time_us, evcode);
+      apply_level_modifiers (virtual_device, time_us, level, key_state);
+    }
 }
 
 static void
@@ -713,6 +906,7 @@ meta_virtual_input_device_native_dispose (GObject *object)
 
   if (virtual_evdev->device)
     {
+      forget_pressed_keyvals (virtual_evdev, g_get_monotonic_time (), 0);
       release_pressed_buttons (virtual_device);
       g_signal_emit_by_name (virtual_evdev->seat,
                              "device-removed",
@@ -720,6 +914,7 @@ meta_virtual_input_device_native_dispose (GObject *object)
 
       g_clear_object (&virtual_evdev->device);
     }
+  g_clear_pointer (&virtual_evdev->pressed_keyvals, g_hash_table_unref);
 
   object_class->dispose (object);
 }
@@ -727,6 +922,7 @@ meta_virtual_input_device_native_dispose (GObject *object)
 static void
 meta_virtual_input_device_native_init (MetaVirtualInputDeviceNative *virtual_device_evdev)
 {
+  virtual_device_evdev->pressed_keyvals = g_hash_table_new (NULL, NULL);
 }
 
 static void
