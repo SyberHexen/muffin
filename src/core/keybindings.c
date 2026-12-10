@@ -2086,6 +2086,28 @@ is_workspace_action (gint action)
     return FALSE;
 }
 
+/* The binding waiting for the release of @keycode, its modifiers released
+ * first or not: a push-to-talk shortcut ends when its key comes up */
+static MetaKeyBinding *
+get_release_pending_binding (MetaKeyBindingManager *keys,
+                             xkb_keycode_t          keycode)
+{
+  GHashTableIter iter;
+  gpointer value;
+
+  g_hash_table_iter_init (&iter, keys->key_bindings);
+  while (g_hash_table_iter_next (&iter, NULL, &value))
+    {
+      MetaKeyBinding *binding = value;
+
+      if (binding->release_pending &&
+          resolved_key_combo_has_keycode (&binding->resolved_combo, keycode))
+        return binding;
+    }
+
+  return NULL;
+}
+
 static gboolean
 process_event (MetaDisplay          *display,
                MetaWindow           *window,
@@ -2111,6 +2133,9 @@ process_event (MetaDisplay          *display,
    * modifier-only binding) */
   if (event->type == CLUTTER_KEY_RELEASE && !allow_release)
     {
+      if (!binding || !binding->release_pending)
+        binding = get_release_pending_binding (keys, keycode) ?: binding;
+
       if (binding && binding->release_pending)
         {
           meta_topic (META_DEBUG_KEYBINDINGS,
