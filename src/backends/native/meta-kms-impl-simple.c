@@ -29,6 +29,7 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include "backends/native/meta-gpu-kms.h"
 #include "backends/native/meta-kms-connector.h"
 #include "backends/native/meta-kms-crtc.h"
 #include "backends/native/meta-kms-device-private.h"
@@ -2036,6 +2037,7 @@ typedef struct _AtomicCommit
   GList *color_acs;             /* AtomicCrtc with a waiting gamma added */
   MetaKmsPageFlip *page_flip;   /* of a commit for one CRTC */
   GList *page_flips;            /* all in the commit */
+  GList *hdr_refusals;          /* HdrRefusal: sent SDR, once it goes out */
   gboolean allow_modeset;
   gboolean blocking;
   GString *log;                 /* MUFFIN_DEBUG_KMS_ATOMIC=1 */
@@ -2074,6 +2076,12 @@ atomic_commit_new (AtomicDevice *adev,
   return commit;
 }
 
+typedef struct _HdrRefusal
+{
+  MetaKmsConnector *connector;
+  drmModeModeInfo mode;
+} HdrRefusal;
+
 static void
 atomic_commit_free (AtomicCommit *commit)
 {
@@ -2084,6 +2092,7 @@ atomic_commit_free (AtomicCommit *commit)
   g_list_free (commit->cursor_crtcs);
   g_list_free (commit->color_acs);
   g_list_free (commit->page_flips);
+  g_list_free_full (commit->hdr_refusals, g_free);
   if (commit->log)
     g_string_free (commit->log, TRUE);
   g_free (commit);
@@ -3016,6 +3025,406 @@ store_gamma_only_update (MetaKmsImplSimple *impl_simple,
 }
 
 /*
+ * HDR signals refused.
+ *
+ * A link may not carry an HDR signal in a mode it carries SDR in (amdgpu
+ * refuses it for the bandwidth). Before a commit setting modes and an HDR
+ * signal goes out it is tested; one the driver refuses as invalid (or as
+ * beyond the link, -ENOSPC from DP MST) is tested again with the HDR signals
+ * left out a connector more at a time, until it goes through, then with
+ * each put back that it still goes through with. The connectors left
+ * without are sent SDR, and their refusal is remembered
+ * (meta_kms_connector_hdr_signal_refused ()): the monitors are set up anew
+ * in SDR. Other failures (busy, no master, no memory, an HDR metadata blob
+ * gone) are none of HDR's doing, and the commit goes out as it is.
+ */
+
+/* The mode 'connector' is in after 'update': its mode set's, or its last */
+static const drmModeModeInfo *
+get_connector_drm_mode (MetaKmsImplSimple *impl_simple,
+                        MetaKmsUpdate     *update,
+                        MetaKmsConnector  *connector)
+{
+  GHashTableIter iter;
+  gpointer value;
+  GList *l;
+
+  for (l = meta_kms_update_get_mode_sets (update); l; l = l->next)
+    {
+      MetaKmsModeSet *mode_set = l->data;
+
+      if (g_list_find (mode_set->connectors, connector))
+        return mode_set->drm_mode;
+    }
+
+  g_hash_table_iter_init (&iter, impl_simple->cached_mode_sets);
+  while (g_hash_table_iter_next (&iter, NULL, &value))
+    {
+      CachedModeSet *cached_mode_set = value;
+
+      if (g_list_find (cached_mode_set->connectors, connector))
+        return cached_mode_set->drm_mode;
+    }
+
+  return NULL;
+}
+
+static void
+add_sdr_signal (drmModeAtomicReq *req,
+                MetaKmsConnector *connector)
+{
+  uint32_t colorspace_prop_id, hdr_metadata_prop_id;
+  uint64_t colorspace_value;
+
+  if (!meta_kms_connector_get_sdr_signal (connector,
+                                          &colorspace_prop_id,
+                                          &colorspace_value,
+                                          &hdr_metadata_prop_id))
+    return;
+
+  /* set again later in the request, so these values are the ones sent */
+  drmModeAtomicAddProperty (req, meta_kms_connector_get_id (connector),
+                            colorspace_prop_id, colorspace_value);
+  if (hdr_metadata_prop_id)
+    drmModeAtomicAddProperty (req, meta_kms_connector_get_id (connector),
+                              hdr_metadata_prop_id, 0);
+}
+
+static gboolean
+is_refused_as_invalid (int ret)
+{
+  return ret == -EINVAL || ret == -ERANGE || ret == -ENOSPC;
+}
+
+/* Whether the HDR metadata blobs 'update' sets on 'device' all exist: one
+ * gone would be refused as invalid as well */
+static gboolean
+hdr_metadata_blobs_exist (MetaKmsUpdate *update,
+                          MetaKmsDevice *device,
+                          int            fd)
+{
+  GList *l;
+
+  for (l = meta_kms_update_get_connector_properties (update); l; l = l->next)
+    {
+      MetaKmsConnectorProperty *connector_property = l->data;
+      MetaKmsConnector *connector = connector_property->connector;
+      uint32_t colorspace_prop_id, hdr_metadata_prop_id;
+      uint64_t colorspace_value;
+      drmModePropertyBlobRes *blob;
+
+      if (meta_kms_connector_get_device (connector) != device ||
+          !connector_property->value ||
+          !meta_kms_connector_get_sdr_signal (connector,
+                                              &colorspace_prop_id,
+                                              &colorspace_value,
+                                              &hdr_metadata_prop_id) ||
+          connector_property->prop_id != hdr_metadata_prop_id)
+        continue;
+
+      blob = drmModeGetPropertyBlob (fd, connector_property->value);
+      if (!blob)
+        return FALSE;
+      drmModeFreePropertyBlob (blob);
+    }
+
+  return TRUE;
+}
+
+/* The tile group of 'connector' (0: not tiled) */
+static uint32_t
+get_tile_group (MetaKmsConnector *connector)
+{
+  const MetaKmsConnectorState *state =
+    meta_kms_connector_get_current_state (connector);
+
+  return state ? state->tile_info.group_id : 0;
+}
+
+/* Whether 'connector' sends the HDR color space 'update' asks for
+ * already (new HDR metadata or not) */
+static gboolean
+sends_hdr_already (MetaKmsUpdate    *update,
+                   MetaKmsConnector *connector,
+                   int               fd)
+{
+  uint32_t colorspace_prop_id, hdr_metadata_prop_id;
+  uint64_t colorspace_value;
+  GList *l;
+
+  if (!meta_kms_connector_get_sdr_signal (connector,
+                                          &colorspace_prop_id,
+                                          &colorspace_value,
+                                          &hdr_metadata_prop_id))
+    return FALSE;
+
+  for (l = meta_kms_update_get_connector_properties (update); l; l = l->next)
+    {
+      MetaKmsConnectorProperty *connector_property = l->data;
+
+      if (connector_property->connector == connector &&
+          connector_property->prop_id == colorspace_prop_id)
+        return connector_property_is_current (fd,
+                                              meta_kms_connector_get_id (connector),
+                                              colorspace_prop_id,
+                                              connector_property->value);
+    }
+
+  return FALSE;
+}
+
+/* Sets 'connector' in 'sdr', and the other tiles of its monitor */
+static void
+set_sdr (GPtrArray *connectors,
+         gboolean  *sdr,
+         guint      index,
+         gboolean   value)
+{
+  uint32_t group = get_tile_group (g_ptr_array_index (connectors, index));
+  guint i;
+
+  for (i = 0; i < connectors->len; i++)
+    {
+      if (i == index ||
+          (group && get_tile_group (g_ptr_array_index (connectors, i)) == group))
+        sdr[i] = value;
+    }
+}
+
+/* Adds the RGB range and color format of the last successful mode set on
+ * the connectors 'update' sets modes for to 'req': FALSE if none */
+static gboolean
+add_good_color_properties (MetaKmsUpdate    *update,
+                           AtomicCommit     *commit,
+                           drmModeAtomicReq *req)
+{
+  gboolean any = FALSE;
+  GList *l, *k;
+
+  for (l = meta_kms_update_get_mode_sets (update); l; l = l->next)
+    {
+      MetaKmsModeSet *mode_set = l->data;
+
+      for (k = mode_set->connectors; k; k = k->next)
+        {
+          MetaKmsConnector *connector = k->data;
+          uint32_t rgb_range_prop_id, color_format_prop_id;
+          uint64_t rgb_range_value, color_format_value;
+
+          if (meta_kms_connector_get_device (connector) != commit->adev->device ||
+              !meta_kms_connector_get_good_color_properties (connector,
+                                                             &rgb_range_prop_id,
+                                                             &rgb_range_value,
+                                                             &color_format_prop_id,
+                                                             &color_format_value))
+            continue;
+
+          if (rgb_range_prop_id)
+            drmModeAtomicAddProperty (req, meta_kms_connector_get_id (connector),
+                                      rgb_range_prop_id, rgb_range_value);
+          if (color_format_prop_id)
+            drmModeAtomicAddProperty (req, meta_kms_connector_get_id (connector),
+                                      color_format_prop_id, color_format_value);
+          any = TRUE;
+        }
+    }
+
+  return any;
+}
+
+/* Whether the commit goes through with the last working RGB range and color
+ * format: then it is sent with them, HDR kept (as the legacy path goes
+ * back to them, see mode_set_color_properties()) */
+static gboolean
+goes_with_good_color_properties (MetaKmsUpdate *update,
+                                 AtomicCommit  *commit)
+{
+  drmModeAtomicReq *req = drmModeAtomicDuplicate (commit->req);
+  int ret = -EINVAL;
+
+  if (!req)
+    return FALSE;
+
+  if (add_good_color_properties (update, commit, req))
+    ret = drmModeAtomicCommit (commit->adev->fd, req,
+                               DRM_MODE_ATOMIC_TEST_ONLY |
+                               DRM_MODE_ATOMIC_ALLOW_MODESET,
+                               NULL);
+  drmModeAtomicFree (req);
+
+  if (ret != 0)
+    return FALSE;
+
+  g_warning ("Mode set refused with the color format and RGB range asked "
+             "for; using the last working ones");
+  ATOMIC_LOG (commit, " good-color-properties");
+  add_good_color_properties (update, commit, commit->req);
+  return TRUE;
+}
+
+/* Tests the commit with the connectors marked in 'sdr' sent SDR, and with
+ * the last working RGB range and color format of 'good_update' if given */
+static int
+test_with_sdr (AtomicCommit  *commit,
+               GPtrArray     *connectors,
+               gboolean      *sdr,
+               MetaKmsUpdate *good_update)
+{
+  drmModeAtomicReq *req = drmModeAtomicDuplicate (commit->req);
+  unsigned int i;
+  int ret;
+
+  if (!req)
+    return -ENOMEM;
+
+  if (good_update)
+    add_good_color_properties (good_update, commit, req);
+  for (i = 0; i < connectors->len; i++)
+    {
+      if (sdr[i])
+        add_sdr_signal (req, g_ptr_array_index (connectors, i));
+    }
+  ret = drmModeAtomicCommit (commit->adev->fd, req,
+                             DRM_MODE_ATOMIC_TEST_ONLY |
+                             DRM_MODE_ATOMIC_ALLOW_MODESET,
+                             NULL);
+  drmModeAtomicFree (req);
+
+  return ret;
+}
+
+/* The smallest set of connectors in SDR the commit goes through with: a
+ * connector more in SDR at a time, until it goes through, then each put back
+ * that it still goes through with. FALSE if there is none, or on a failure
+ * that isn't HDR's to judge before one is found. */
+static gboolean
+find_sdr_set (AtomicCommit  *commit,
+              GPtrArray     *connectors,
+              gboolean      *sdr,
+              MetaKmsUpdate *good_update)
+{
+  unsigned int i, n;
+  int ret;
+
+  memset (sdr, 0, sizeof (gboolean) * connectors->len);
+  for (n = 0; n < connectors->len; n++)
+    {
+      set_sdr (connectors, sdr, n, TRUE);
+      ret = test_with_sdr (commit, connectors, sdr, good_update);
+      if (ret == 0)
+        break;
+      if (!is_refused_as_invalid (ret))
+        return FALSE;
+    }
+  if (n == connectors->len)
+    return FALSE;
+
+  for (i = 0; i < n; i++)
+    {
+      if (!sdr[i])
+        continue;
+      set_sdr (connectors, sdr, i, FALSE);
+      ret = test_with_sdr (commit, connectors, sdr, good_update);
+      if (ret != 0)
+        set_sdr (connectors, sdr, i, TRUE);
+      /* the set found goes through: kept as it is on another failure */
+      if (ret != 0 && !is_refused_as_invalid (ret))
+        break;
+    }
+
+  return TRUE;
+}
+
+static void
+drop_refused_hdr_signals (MetaKmsImplSimple *impl_simple,
+                          MetaKmsUpdate     *update,
+                          AtomicCommit      *commit)
+{
+  MetaKmsDevice *device = commit->adev->device;
+  g_autoptr (GPtrArray) connectors = g_ptr_array_new ();
+  g_autoptr (GPtrArray) sending = g_ptr_array_new ();
+  g_autofree gboolean *sdr = NULL;
+  unsigned int i;
+  GList *l;
+  int ret;
+
+  if (commit->crtc || !meta_kms_update_get_mode_sets (update))
+    return;
+
+  /* The connectors to send HDR newly first (a monitor switched to HDR by
+   * passthrough), then the ones sending it already: the one a refused HDR
+   * signal is taken off is the one that asks for it newly */
+  for (l = meta_kms_update_get_connector_properties (update); l; l = l->next)
+    {
+      MetaKmsConnectorProperty *connector_property = l->data;
+      MetaKmsConnector *connector = connector_property->connector;
+
+      if (meta_kms_connector_get_device (connector) == device &&
+          meta_kms_connector_is_hdr_signal (connector,
+                                            connector_property->prop_id,
+                                            connector_property->value) &&
+          get_connector_drm_mode (impl_simple, update, connector) &&
+          !g_ptr_array_find (connectors, connector, NULL) &&
+          !g_ptr_array_find (sending, connector, NULL))
+        {
+          if (sends_hdr_already (update, connector, commit->adev->fd))
+            g_ptr_array_add (sending, connector);
+          else
+            g_ptr_array_add (connectors, connector);
+        }
+    }
+  for (i = 0; i < sending->len; i++)
+    {
+      if (!g_ptr_array_find (connectors, g_ptr_array_index (sending, i), NULL))
+        g_ptr_array_add (connectors, g_ptr_array_index (sending, i));
+    }
+  if (connectors->len == 0)
+    return;
+
+  sdr = g_new0 (gboolean, connectors->len);
+  ret = test_with_sdr (commit, connectors, sdr, NULL);
+  if (!is_refused_as_invalid (ret) ||
+      !hdr_metadata_blobs_exist (update, device, commit->adev->fd))
+    return;
+
+  /* A color format or RGB range the mode can't be sent in isn't HDR's
+   * doing: the last working ones are sent, HDR kept */
+  if (goes_with_good_color_properties (update, commit))
+    return;
+
+  /* in SDR, then in SDR with the last working color format and RGB range
+   * as well (neither alone may do) */
+  if (find_sdr_set (commit, connectors, sdr, NULL))
+    ;
+  else if (find_sdr_set (commit, connectors, sdr, update))
+    {
+      ATOMIC_LOG (commit, " good-color-properties");
+      add_good_color_properties (update, commit, commit->req);
+    }
+  else
+    return;
+
+  for (i = 0; i < connectors->len; i++)
+    {
+      MetaKmsConnector *connector = g_ptr_array_index (connectors, i);
+
+      if (!sdr[i])
+        continue;
+
+      HdrRefusal *refusal;
+
+      ATOMIC_LOG (commit, " conn[%u sdr]", meta_kms_connector_get_id (connector));
+      add_sdr_signal (commit->req, connector);
+
+      /* remembered once the commit goes out (process_update_atomic()) */
+      refusal = g_new0 (HdrRefusal, 1);
+      refusal->connector = connector;
+      refusal->mode = *get_connector_drm_mode (impl_simple, update, connector);
+      commit->hdr_refusals = g_list_append (commit->hdr_refusals, refusal);
+    }
+}
+
+/*
  * Sends @update as atomic commits. Returns NULL, with nothing sent, when
  * the legacy path should take it (an atomic mode set refused: the legacy
  * path retries with other color formats).
@@ -3054,10 +3463,20 @@ process_update_atomic (MetaKmsImplSimple *impl_simple,
           break;
         }
 
+      drop_refused_hdr_signals (impl_simple, update, commit);
+
       if (!send_atomic_commit (impl_simple, update, commit, &error))
         {
           disable_adev = commit->adev;
           break;
+        }
+
+      for (GList *r = commit->hdr_refusals; r; r = r->next)
+        {
+          HdrRefusal *refusal = r->data;
+
+          meta_kms_connector_hdr_signal_refused (refusal->connector,
+                                                 &refusal->mode);
         }
 
       any_sent = TRUE;

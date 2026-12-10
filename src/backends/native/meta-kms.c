@@ -660,6 +660,14 @@ meta_kms_update_states_sync (MetaKms *kms)
   return GPOINTER_TO_INT (ret);
 }
 
+/* Main context: the outputs are read again (see
+ * meta_kms_connector_hdr_signal_refused ()) */
+void
+meta_kms_emit_resources_changed (MetaKms *kms)
+{
+  g_signal_emit (kms, signals[RESOURCES_CHANGED], 0);
+}
+
 static void
 handle_hotplug_event (MetaKms *kms)
 {

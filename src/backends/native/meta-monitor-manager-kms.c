@@ -59,6 +59,7 @@
 #include "backends/native/meta-kms-update.h"
 #include "backends/native/meta-kms.h"
 #include "backends/native/meta-launcher.h"
+#include "backends/native/meta-kms-connector.h"
 #include "backends/native/meta-output-kms.h"
 #include "backends/native/meta-renderer-native.h"
 #include "clutter/clutter.h"
@@ -246,12 +247,47 @@ apply_crtc_assignments (MetaMonitorManager *manager,
       if (output->supported_color_formats & (1 << output_info->color_format))
         output->color_format = output_info->color_format;
       if (output->supported_color_modes & (1 << output_info->color_mode))
-        output->color_mode = output_info->color_mode;
+        {
+          output->color_mode = output_info->color_mode;
+          output->requested_color_mode = output_info->color_mode;
+        }
       output->no_hdr_auto_switch = output_info->no_hdr_auto_switch;
       output->vrr_mode = output->vrr_capable ? output_info->vrr_mode
                                              : META_OUTPUT_VRR_MODE_OFF;
       output->sdr_white_level = output_info->sdr_white_level;
       output->hdr_peak_luminance = output_info->hdr_peak_luminance;
+
+      /* An HDR signal that can't be sent: SDR, before views are made for
+       * the output */
+      meta_output_kms_update_hdr_refused (output);
+      if (output->color_mode == META_OUTPUT_COLOR_MODE_BT2100 &&
+          !meta_output_kms_prepare_hdr_signal (output))
+        {
+          output->color_mode = META_OUTPUT_COLOR_MODE_DEFAULT;
+          output->hdr_refused = TRUE;
+        }
+    }
+
+  /* A tiled monitor goes SDR as a whole when a tile of it can't send HDR */
+  for (i = 0; i < n_outputs; i++)
+    {
+      MetaOutput *output = outputs[i]->output;
+      unsigned int j;
+
+      if (!output->hdr_refused || !output->tile_info.group_id)
+        continue;
+
+      for (j = 0; j < n_outputs; j++)
+        {
+          MetaOutput *tile = outputs[j]->output;
+
+          if (tile->tile_info.group_id == output->tile_info.group_id &&
+              tile->color_mode == META_OUTPUT_COLOR_MODE_BT2100)
+            {
+              tile->color_mode = META_OUTPUT_COLOR_MODE_DEFAULT;
+              tile->hdr_refused = TRUE;
+            }
+        }
     }
 
   /* Disable outputs not mentioned in the list */
@@ -612,6 +648,12 @@ on_kms_resources_changed (MetaKms            *kms,
 }
 
 static void
+meta_monitor_manager_kms_forget_hdr_refusals (MetaMonitorManager *manager)
+{
+  meta_kms_forget_hdr_refusals ();
+}
+
+static void
 meta_monitor_manager_kms_connect_hotplug_handler (MetaMonitorManagerKms *manager_kms)
 {
   MetaMonitorManager *manager = META_MONITOR_MANAGER (manager_kms);
@@ -795,4 +837,5 @@ meta_monitor_manager_kms_class_init (MetaMonitorManagerKmsClass *klass)
   manager_class->get_max_screen_size = meta_monitor_manager_kms_get_max_screen_size;
   manager_class->get_default_layout_mode = meta_monitor_manager_kms_get_default_layout_mode;
   manager_class->get_config_file_basename = meta_monitor_manager_kms_get_config_file_basename;
+  manager_class->forget_hdr_refusals = meta_monitor_manager_kms_forget_hdr_refusals;
 }

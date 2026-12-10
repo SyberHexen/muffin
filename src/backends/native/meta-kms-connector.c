@@ -27,11 +27,17 @@
 #include <errno.h>
 #include <math.h>
 
+#include "backends/meta-backend-private.h"
+#include "backends/native/meta-backend-native.h"
 #include "backends/native/meta-gpu-kms.h"
 #include "backends/native/meta-kms-crtc.h"
 #include "backends/native/meta-kms-device-private.h"
 #include "backends/native/meta-kms-impl-device.h"
 #include "backends/native/meta-kms-update-private.h"
+#include "backends/native/meta-kms-private.h"
+
+/* hdr_refusals and reconfigure_idle_id: from either thread */
+G_LOCK_DEFINE_STATIC (hdr_refused);
 
 struct _MetaKmsConnector
 {
@@ -64,6 +70,16 @@ struct _MetaKmsConnector
   gboolean have_colorspace_bt2020;
   uint32_t hdr_metadata_prop_id;
   uint32_t hdr_metadata_blob_id;
+  /* The blobs before it, which updates still on their way may set */
+#define N_RETIRED_HDR_METADATA_BLOBS 4
+  uint32_t retired_hdr_metadata_blob_ids[N_RETIRED_HDR_METADATA_BLOBS];
+  int next_retired_hdr_metadata_blob;
+
+  /* The HDR metadata couldn't be made once: the monitors were set up anew
+   * to try again (meta_kms_connector_prepare_hdr_signal ()) */
+  gboolean hdr_blob_retried;
+  /* hdr_refusals_generation when it was */
+  unsigned int hdr_blob_retried_generation;
   /* The display's luminance for the HDR metadata, in cd/m², 0 if unknown;
    * and the values the current blob was made with */
   float hdr_max_luminance, hdr_max_frame_avg, hdr_min_luminance;
@@ -256,6 +272,194 @@ meta_kms_connector_restore_color_properties_in_impl (MetaKmsConnector *connector
   return restored;
 }
 
+static guint reconfigure_idle_id;
+
+static gboolean
+emit_resources_changed (gpointer user_data)
+{
+  MetaKms *kms = user_data;
+
+  G_LOCK (hdr_refused);
+  reconfigure_idle_id = 0;
+  G_UNLOCK (hdr_refused);
+
+  meta_kms_emit_resources_changed (kms);
+
+  return G_SOURCE_REMOVE;
+}
+
+/* The monitors are set up anew, once for any number of requests, in an idle
+ * of its own: not from the KMS callbacks, which run in the middle of drawing
+ * a frame (waiting for page flips), where views can't be replaced. Either
+ * thread. */
+void
+meta_kms_connector_queue_reconfigure (MetaKmsConnector *connector)
+{
+  G_LOCK (hdr_refused);
+  if (!reconfigure_idle_id)
+    reconfigure_idle_id =
+      g_idle_add_full (G_PRIORITY_DEFAULT, emit_resources_changed,
+                       g_object_ref (meta_backend_native_get_kms (
+                         META_BACKEND_NATIVE (meta_get_backend ()))),
+                       g_object_unref);
+  G_UNLOCK (hdr_refused);
+}
+
+/*
+ * Displays and modes the HDR signal was refused in (as the link can't carry
+ * it with the mode), by connector and EDID (another link may carry it for
+ * the same display, or one alike): they stay
+ * SDR in the mode, until the user applies a configuration
+ * (meta_kms_forget_hdr_refusals ()) or the session ends. Not on hotplugs:
+ * some displays connect anew when their signal changes, which would retry it
+ * on and on. (An MST connector made anew may have another name: HDR is
+ * tried again once there.) One refused for what another monitor took of a
+ * shared link is tried again once the user applies a configuration too.
+ */
+static GHashTable *hdr_refusals;
+/* Counted up when forgotten */
+static unsigned int hdr_refusals_generation;
+
+static char *
+get_hdr_refusal_key (MetaKmsConnector      *connector,
+                     const drmModeModeInfo *mode)
+{
+  MetaKmsConnectorState *state = connector->current_state;
+  g_autofree char *display = NULL;
+
+  if (state && state->edid_data)
+    display = g_compute_checksum_for_bytes (G_CHECKSUM_SHA256, state->edid_data);
+
+  return g_strdup_printf ("%s %s %s %u %u %u %u %u %u %u %u %u %u %u %u",
+                          meta_kms_device_get_path (connector->device),
+                          connector->name, display ? display : "-",
+                          mode->clock,
+                          mode->hdisplay, mode->hsync_start, mode->hsync_end,
+                          mode->htotal, mode->hskew,
+                          mode->vdisplay, mode->vsync_start, mode->vsync_end,
+                          mode->vtotal, mode->vscan, mode->flags);
+}
+
+/* Whether the display refuses HDR in 'mode' */
+gboolean
+meta_kms_connector_is_hdr_refused_in_mode (MetaKmsConnector      *connector,
+                                           const drmModeModeInfo *mode)
+{
+  g_autofree char *key = get_hdr_refusal_key (connector, mode);
+  gboolean refused;
+
+  G_LOCK (hdr_refused);
+  refused = hdr_refusals && g_hash_table_contains (hdr_refusals, key);
+  G_UNLOCK (hdr_refused);
+
+  return refused;
+}
+
+/* The user applied a configuration: HDR is tried again where it was
+ * refused */
+void
+meta_kms_forget_hdr_refusals (void)
+{
+  G_LOCK (hdr_refused);
+  if (hdr_refusals)
+    g_hash_table_remove_all (hdr_refusals);
+  hdr_refusals_generation++;
+  G_UNLOCK (hdr_refused);
+}
+
+/*
+ * The driver refuses the HDR signal in 'mode' (as the link can't carry it
+ * with the mode), and the connector is sent SDR. The monitors are set up
+ * anew, where the output goes SDR, its views with it: otherwise they would
+ * stay in BT.2100 and send PQ in an SDR signal (see
+ * meta_kms_connector_prepare_hdr_signal ()). The refusal is remembered (see
+ * hdr_refusals). KMS impl thread.
+ */
+void
+meta_kms_connector_hdr_signal_refused (MetaKmsConnector      *connector,
+                                       const drmModeModeInfo *mode)
+{
+  MetaKmsConnectorState *state = connector->current_state;
+  uint32_t group = state ? state->tile_info.group_id : 0;
+  g_autoptr (GList) connectors = NULL;
+  GList *l;
+
+  if (group)
+    connectors = meta_kms_impl_device_copy_connectors (
+      meta_kms_device_get_impl_device (connector->device));
+
+  G_LOCK (hdr_refused);
+  if (!hdr_refusals)
+    hdr_refusals = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  g_hash_table_add (hdr_refusals, get_hdr_refusal_key (connector, mode));
+
+  /* the other tiles of the monitor, each sent in a commit of its own, go
+   * SDR with it */
+  for (l = connectors; l; l = l->next)
+    {
+      MetaKmsConnector *tile = l->data;
+
+      if (tile != connector && tile->current_state &&
+          tile->current_state->tile_info.group_id == group)
+        g_hash_table_add (hdr_refusals, get_hdr_refusal_key (tile, mode));
+    }
+  G_UNLOCK (hdr_refused);
+
+  g_warning ("Connector %s refuses the HDR signal in mode %s; using SDR",
+             connector->name, mode->name);
+  meta_kms_connector_queue_reconfigure (connector);
+}
+
+/* The RGB range and color format of the last successful mode set (see
+ * meta_kms_connector_remember_color_properties_in_impl ()): FALSE if not
+ * known. A property the connector lacks has id 0. */
+gboolean
+meta_kms_connector_get_good_color_properties (MetaKmsConnector *connector,
+                                              uint32_t         *rgb_range_prop_id,
+                                              uint64_t         *rgb_range_value,
+                                              uint32_t         *color_format_prop_id,
+                                              uint64_t         *color_format_value)
+{
+  if (!connector->have_good_color_properties)
+    return FALSE;
+
+  *rgb_range_prop_id = connector->broadcast_rgb_prop_id;
+  *rgb_range_value = connector->good_broadcast_rgb_value;
+  *color_format_prop_id = connector->color_format_prop_id;
+  *color_format_value = connector->good_color_format_value;
+  return TRUE;
+}
+
+/* The properties and values of an SDR signal, to send instead of an HDR
+ * one: FALSE if the connector has none */
+gboolean
+meta_kms_connector_get_sdr_signal (MetaKmsConnector *connector,
+                                   uint32_t         *colorspace_prop_id,
+                                   uint64_t         *colorspace_value,
+                                   uint32_t         *hdr_metadata_prop_id)
+{
+  if (!connector->colorspace_prop_id)
+    return FALSE;
+
+  *colorspace_prop_id = connector->colorspace_prop_id;
+  *colorspace_value = connector->colorspace_default_value;
+  *hdr_metadata_prop_id = connector->hdr_metadata_prop_id;
+  return TRUE;
+}
+
+/* Whether the property value sets an HDR signal (see
+ * meta_kms_connector_set_color_mode ()) */
+gboolean
+meta_kms_connector_is_hdr_signal (MetaKmsConnector *connector,
+                                  uint32_t          prop_id,
+                                  uint64_t          value)
+{
+  return (prop_id && prop_id == connector->colorspace_prop_id &&
+          connector->have_colorspace_bt2020 &&
+          value == connector->colorspace_bt2020_value) ||
+         (prop_id && prop_id == connector->hdr_metadata_prop_id && value);
+}
+
 unsigned int
 meta_kms_connector_get_supported_color_modes (MetaKmsConnector *connector)
 {
@@ -326,10 +530,18 @@ ensure_hdr_metadata_blob (MetaKmsConnector *connector,
               sizeof (connector->hdr_primaries)) == 0)
     return connector->hdr_metadata_blob_id;
 
-  /* A blob still set on the connector stays valid until replaced */
+  /* A blob still set on the connector stays valid until replaced. The one
+   * replaced is kept until the next one is: an update made before (being
+   * committed in the KMS thread) may still set it. */
   if (connector->hdr_metadata_blob_id)
     {
-      drmModeDestroyPropertyBlob (fd, connector->hdr_metadata_blob_id);
+      int i = connector->next_retired_hdr_metadata_blob;
+
+      if (connector->retired_hdr_metadata_blob_ids[i])
+        drmModeDestroyPropertyBlob (fd, connector->retired_hdr_metadata_blob_ids[i]);
+      connector->retired_hdr_metadata_blob_ids[i] = connector->hdr_metadata_blob_id;
+      connector->next_retired_hdr_metadata_blob =
+        (i + 1) % N_RETIRED_HDR_METADATA_BLOBS;
       connector->hdr_metadata_blob_id = 0;
     }
 
@@ -395,6 +607,39 @@ ensure_hdr_metadata_blob (MetaKmsConnector *connector,
   return connector->hdr_metadata_blob_id;
 }
 
+/*
+ * For an output set to send HDR in 'mode', before views are made for it:
+ * whether it can. Not if the display refused it in that mode (see
+ * hdr_refusals), nor if the HDR metadata can't be made (no memory for it:
+ * tried again once). Main context. 'fd' is the device's fd: the blob is
+ * created on it.
+ */
+gboolean
+meta_kms_connector_prepare_hdr_signal (MetaKmsConnector      *connector,
+                                       int                    fd,
+                                       const drmModeModeInfo *mode)
+{
+  if (mode && meta_kms_connector_is_hdr_refused_in_mode (connector, mode))
+    return FALSE;
+
+  if (ensure_hdr_metadata_blob (connector, fd))
+    {
+      connector->hdr_blob_retried = FALSE;
+      return TRUE;
+    }
+
+  /* tried again once, and once more for each configuration the user
+   * applies */
+  if (!connector->hdr_blob_retried ||
+      connector->hdr_blob_retried_generation != hdr_refusals_generation)
+    {
+      connector->hdr_blob_retried = TRUE;
+      connector->hdr_blob_retried_generation = hdr_refusals_generation;
+      meta_kms_connector_queue_reconfigure (connector);
+    }
+  return FALSE;
+}
+
 /* 'fd' is the device's fd: the HDR metadata blob is created on it */
 void
 meta_kms_connector_set_color_mode (MetaKmsConnector    *connector,
@@ -410,8 +655,14 @@ meta_kms_connector_set_color_mode (MetaKmsConnector    *connector,
     {
       uint32_t blob_id = ensure_hdr_metadata_blob (connector, fd);
 
+      /* Made for the output's settings before its views were
+       * (meta_kms_connector_prepare_hdr_signal ()); one that fails now
+       * sets the monitors up anew, where it goes SDR if it fails again */
       if (!blob_id)
-        return;
+        {
+          meta_kms_connector_queue_reconfigure (connector);
+          return;
+        }
       meta_kms_update_set_connector_property (update, connector,
                                               connector->colorspace_prop_id,
                                               connector->colorspace_bt2020_value);
@@ -1187,6 +1438,23 @@ static void
 meta_kms_connector_finalize (GObject *object)
 {
   MetaKmsConnector *connector = META_KMS_CONNECTOR (object);
+
+  MetaKmsImplDevice *impl_device =
+    connector->device ? meta_kms_device_get_impl_device (connector->device) : NULL;
+  int i;
+
+  if (impl_device && meta_kms_impl_device_get_fd (impl_device) >= 0)
+    {
+      int fd = meta_kms_impl_device_get_fd (impl_device);
+
+      if (connector->hdr_metadata_blob_id)
+        drmModeDestroyPropertyBlob (fd, connector->hdr_metadata_blob_id);
+      for (i = 0; i < N_RETIRED_HDR_METADATA_BLOBS; i++)
+        {
+          if (connector->retired_hdr_metadata_blob_ids[i])
+            drmModeDestroyPropertyBlob (fd, connector->retired_hdr_metadata_blob_ids[i]);
+        }
+    }
 
   g_clear_pointer (&connector->current_state, meta_kms_connector_state_free);
   g_free (connector->name);

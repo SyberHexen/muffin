@@ -38,6 +38,8 @@ void meta_kms_queue_callback (MetaKms         *kms,
 
 int meta_kms_flush_callbacks (MetaKms *kms);
 
+void meta_kms_emit_resources_changed (MetaKms *kms);
+
 gpointer meta_kms_run_impl_task_sync (MetaKms              *kms,
                                       MetaKmsImplTaskFunc   func,
                                       gpointer              user_data,

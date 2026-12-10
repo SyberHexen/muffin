@@ -248,6 +248,62 @@ meta_output_kms_maps_bt2100_in_hardware (MetaOutput *output)
          get_bt2100_plane (output) != NULL;
 }
 
+/* The display's HDR description, for its HDR metadata */
+static void
+set_hdr_description (MetaOutput *output)
+{
+  MetaOutputKms *output_kms = output->driver_private;
+  /* The EDID's frame average and minimum describe the display only along
+   * with its peak; a peak the user set comes alone */
+  float peak = meta_output_get_hdr_peak_luminance (output);
+  gboolean from_edid = !output->hdr_peak_luminance;
+
+  meta_kms_connector_set_hdr_primaries (output_kms->kms_connector,
+                                        output->has_edid_primaries ?
+                                        output->edid_primaries : NULL);
+  meta_kms_connector_set_hdr_luminance (output_kms->kms_connector,
+                                        peak,
+                                        from_edid ? output->edid_max_frame_avg : 0,
+                                        from_edid ? output->edid_min_luminance : 0);
+}
+
+static const drmModeModeInfo *
+get_assigned_drm_mode (MetaOutput *output)
+{
+  MetaCrtc *crtc = meta_output_get_assigned_crtc (output);
+  const MetaCrtcConfig *crtc_config = crtc ? crtc->config : NULL;
+
+  return crtc_config ? crtc_config->mode->driver_private : NULL;
+}
+
+/* For an output with its CRTC and mode assigned, before its views are made:
+ * whether the display refuses HDR in its mode, kept in output->hdr_refused */
+void
+meta_output_kms_update_hdr_refused (MetaOutput *output)
+{
+  MetaOutputKms *output_kms = output->driver_private;
+  const drmModeModeInfo *drm_mode = get_assigned_drm_mode (output);
+
+  output->hdr_refused =
+    drm_mode &&
+    meta_kms_connector_is_hdr_refused_in_mode (output_kms->kms_connector,
+                                               drm_mode);
+}
+
+/* For an output set to the BT.2100 color mode, with its CRTC and mode
+ * assigned, before its views are made: whether it can send HDR (see
+ * meta_kms_connector_prepare_hdr_signal ()) */
+gboolean
+meta_output_kms_prepare_hdr_signal (MetaOutput *output)
+{
+  MetaOutputKms *output_kms = output->driver_private;
+
+  set_hdr_description (output);
+  return meta_kms_connector_prepare_hdr_signal (output_kms->kms_connector,
+                                                meta_gpu_kms_get_fd (META_GPU_KMS (output->gpu)),
+                                                get_assigned_drm_mode (output));
+}
+
 void
 meta_output_kms_set_color_properties (MetaOutput    *output,
                                       MetaKmsUpdate *kms_update)
@@ -266,18 +322,7 @@ meta_output_kms_set_color_properties (MetaOutput    *output,
 
   if (output->supported_color_modes & (1 << output->color_mode))
     {
-      /* The EDID's frame average and minimum describe the display only
-       * along with its peak; a peak the user set comes alone */
-      float peak = meta_output_get_hdr_peak_luminance (output);
-      gboolean from_edid = !output->hdr_peak_luminance;
-
-      meta_kms_connector_set_hdr_primaries (output_kms->kms_connector,
-                                            output->has_edid_primaries ?
-                                            output->edid_primaries : NULL);
-      meta_kms_connector_set_hdr_luminance (output_kms->kms_connector,
-                                            peak,
-                                            from_edid ? output->edid_max_frame_avg : 0,
-                                            from_edid ? output->edid_min_luminance : 0);
+      set_hdr_description (output);
       g_debug ("Setting color mode of connector %s to %d",
                meta_kms_connector_get_name (output_kms->kms_connector),
                output->color_mode);
@@ -692,6 +737,7 @@ meta_create_kms_output (MetaGpuKms        *gpu_kms,
     output->color_mode = old_output->color_mode;
   else
     output->color_mode = META_OUTPUT_COLOR_MODE_DEFAULT;
+  output->requested_color_mode = output->color_mode;
   if (old_output)
     {
       output->no_hdr_auto_switch = old_output->no_hdr_auto_switch;
@@ -703,6 +749,17 @@ meta_create_kms_output (MetaGpuKms        *gpu_kms,
   meta_output_parse_edid (output, connector_state->edid_data);
   meta_color_correction_load (output->vendor, output->product, output->serial,
                               &output->color_correction);
+
+  /* Both set again when the output is configured; until then, the same
+   * display's (meta_monitor_get_requested_color_mode ()) */
+  if (old_output &&
+      g_strcmp0 (old_output->vendor, output->vendor) == 0 &&
+      g_strcmp0 (old_output->product, output->product) == 0 &&
+      g_strcmp0 (old_output->serial, output->serial) == 0)
+    {
+      output->requested_color_mode = old_output->requested_color_mode;
+      output->hdr_refused = old_output->hdr_refused;
+    }
 
   output->connector_type = meta_kms_connector_get_connector_type (kms_connector);
 
