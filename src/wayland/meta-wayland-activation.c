@@ -354,10 +354,6 @@ activation_activate (struct wl_client   *client,
     const char *activation_reason = NULL;
     gboolean can_activate = FALSE;
 
-    window = meta_wayland_surface_get_window (surface);
-    if (!window)
-        return;
-
     token = g_hash_table_lookup (activation->tokens, token_str);
     if (token)
       {
@@ -371,6 +367,16 @@ activation_activate (struct wl_client   *client,
 
     if (!sequence)
         return;
+
+    /* A surface without a window (a layer surface, say) has nothing to
+     * activate, but its startup has ended: left open, the sequence would
+     * show the app as starting until it times out. */
+    window = meta_wayland_surface_get_window (surface);
+    if (!window)
+      {
+        meta_startup_sequence_complete (sequence);
+        return;
+      }
 
     if (token)
     {
