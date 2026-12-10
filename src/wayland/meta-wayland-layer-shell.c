@@ -1735,6 +1735,12 @@ meta_wayland_layer_surface_apply_state (MetaWaylandSurfaceRole  *surface_role,
       layer_surface->current.keyboard_interactivity != old_state.keyboard_interactivity ||
       layer_surface->current.layer != old_state.layer)
     meta_wayland_layer_shell_sync_keyboard_focus (surface->compositor);
+
+  /* Whether it takes the keyboard decides whether a TOP surface gives way
+   * to a fullscreen window (meta_window_wayland_calculate_layer ()) */
+  if (layer_surface->current.keyboard_interactivity != old_state.keyboard_interactivity &&
+      meta_wayland_surface_get_window (surface))
+    meta_window_update_layer (meta_wayland_surface_get_window (surface));
 }
 
 static void
