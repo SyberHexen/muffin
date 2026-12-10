@@ -71,6 +71,12 @@ struct _MetaKeyBinding
   gint flags;
   /* The binding should respond to release, and was just pressed */
   gboolean release_pending;
+  /* the key it was pressed with: its release ends it, whatever the
+   * keymap meanwhile */
+  guint release_keycode;
+  /* X11: its key was still down when a grab ended, so its release goes
+   * to a client; the server's raw release of the key ends it */
+  gboolean release_lost;
   MetaKeyHandler *handler;
 };
 
@@ -129,6 +135,8 @@ typedef struct
   ClutterModifierType window_grab_modifiers;
   ClutterModifierType mouse_zoom_modifiers;
   gboolean zoom_grab_active;
+  /* some binding has release_lost set */
+  gboolean have_lost_releases;
 } MetaKeyBindingManager;
 
 void     meta_display_init_keys             (MetaDisplay *display);
@@ -139,6 +147,16 @@ gboolean meta_window_grab_all_keys          (MetaWindow  *window,
                                              guint32      timestamp);
 void     meta_window_ungrab_all_keys        (MetaWindow  *window,
                                              guint32      timestamp);
+void meta_keybindings_release_lifted_keys (MetaDisplay *display);
+
+void meta_keybindings_process_raw_release (MetaDisplay *display,
+                                           guint        keycode,
+                                           guint32      timestamp);
+
+gboolean meta_keybindings_process_pending_release (MetaDisplay     *display,
+                                                   MetaWindow      *window,
+                                                   ClutterKeyEvent *event);
+
 gboolean meta_keybindings_process_event     (MetaDisplay        *display,
                                              MetaWindow         *window,
                                              const ClutterEvent *event);

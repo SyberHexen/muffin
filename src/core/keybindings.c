@@ -814,6 +814,28 @@ rebuild_binding_table (MetaKeyBindingManager *keys,
 {
   MetaKeyBinding *b;
   GList *p, *g;
+  GHashTableIter iter;
+  gpointer value;
+  /* held bindings, as copies of their name and combo */
+  g_autoptr (GPtrArray) pending = g_ptr_array_new_with_free_func (g_free);
+  g_autoptr (GArray) pending_combos = g_array_new (FALSE, FALSE, sizeof (MetaKeyCombo));
+  g_autoptr (GArray) pending_keycodes = g_array_new (FALSE, FALSE, sizeof (guint));
+  g_autoptr (GArray) pending_lost = g_array_new (FALSE, FALSE, sizeof (gboolean));
+
+  /* A binding held down (its release pending) stays so in the new table:
+   * the table changes when any binding is added, while one is held */
+  g_hash_table_iter_init (&iter, keys->key_bindings);
+  while (g_hash_table_iter_next (&iter, NULL, &value))
+    {
+      b = value;
+      if (b->release_pending)
+        {
+          g_ptr_array_add (pending, g_strdup (b->name));
+          g_array_append_val (pending_combos, b->combo);
+          g_array_append_val (pending_keycodes, b->release_keycode);
+          g_array_append_val (pending_lost, b->release_lost);
+        }
+    }
 
   g_hash_table_remove_all (keys->key_bindings);
 
@@ -864,6 +886,33 @@ rebuild_binding_table (MetaKeyBindingManager *keys,
         }
 
       g = g->next;
+    }
+
+  if (pending->len > 0)
+    {
+      g_hash_table_iter_init (&iter, keys->key_bindings);
+      while (g_hash_table_iter_next (&iter, NULL, &value))
+        {
+          guint i;
+
+          b = value;
+          for (i = 0; i < pending->len; i++)
+            {
+              MetaKeyCombo *combo = &g_array_index (pending_combos, MetaKeyCombo, i);
+
+              if (g_strcmp0 (b->name, g_ptr_array_index (pending, i)) == 0 &&
+                  b->combo.keysym == combo->keysym &&
+                  b->combo.keycode == combo->keycode &&
+                  b->combo.modifiers == combo->modifiers)
+                {
+                  b->release_pending = TRUE;
+                  b->release_keycode = g_array_index (pending_keycodes, guint, i);
+                  b->release_lost = g_array_index (pending_lost, gboolean, i);
+                  if (b->release_lost)
+                    keys->have_lost_releases = TRUE;
+                }
+            }
+        }
     }
 
   meta_topic (META_DEBUG_KEYBINDINGS,
@@ -1701,6 +1750,17 @@ meta_window_ungrab_keys (MetaWindow  *window)
     }
 }
 
+/* The action of an external grab's binding: its grab's, which a keymap
+ * change since (re-resolving the binding's keys) doesn't change */
+static guint
+external_grab_action (MetaKeyBindingManager *keys,
+                      MetaKeyBinding        *binding)
+{
+  MetaKeyGrab *grab = g_hash_table_lookup (external_grabs, binding->name);
+
+  return grab ? grab->action : get_keybinding_action (keys, &binding->resolved_combo);
+}
+
 static void
 handle_external_grab (MetaDisplay     *display,
                       MetaWindow      *window,
@@ -1709,7 +1769,7 @@ handle_external_grab (MetaDisplay     *display,
                       gpointer         user_data)
 {
   MetaKeyBindingManager *keys = &display->key_binding_manager;
-  guint action = get_keybinding_action (keys, &binding->resolved_combo);
+  guint action = external_grab_action (keys, binding);
   if (event->type == CLUTTER_KEY_RELEASE)
     meta_display_accelerator_deactivate (display, action, event);
   else
@@ -1781,6 +1841,7 @@ meta_display_ungrab_accelerator (MetaDisplay *display,
 {
   MetaKeyBindingManager *keys = &display->key_binding_manager;
   MetaKeyBinding *binding;
+  gboolean held = FALSE;
   MetaKeyGrab *grab;
   g_autofree char *key = NULL;
   MetaResolvedKeyCombo resolved_combo = { NULL, 0 };
@@ -1797,6 +1858,10 @@ meta_display_ungrab_accelerator (MetaDisplay *display,
   if (binding)
     {
       int i;
+
+      /* held: its grabber gets the release it won't otherwise get, once
+       * the binding is gone (a handler may ungrab too) */
+      held = binding->release_pending;
 
       if (!meta_is_wayland_compositor ())
         {
@@ -1815,6 +1880,10 @@ meta_display_ungrab_accelerator (MetaDisplay *display,
 
   g_hash_table_remove (external_grabs, key);
   resolved_key_combo_reset (&resolved_combo);
+
+  if (held)
+    g_signal_emit_by_name (display, "accelerator-deactivated", action,
+                           NULL, (guint) meta_display_get_current_time_roundtrip (display));
 
   return TRUE;
 }
@@ -2101,11 +2170,133 @@ get_release_pending_binding (MetaKeyBindingManager *keys,
       MetaKeyBinding *binding = value;
 
       if (binding->release_pending &&
-          resolved_key_combo_has_keycode (&binding->resolved_combo, keycode))
+          (binding->release_keycode ?
+           binding->release_keycode == keycode :
+           resolved_key_combo_has_keycode (&binding->resolved_combo, keycode)))
         return binding;
     }
 
   return NULL;
+}
+
+static void
+release_lost_bindings (MetaDisplay *display,
+                       const char  *down,
+                       int          keycode,
+                       guint32      timestamp)
+{
+  MetaKeyBindingManager *keys = &display->key_binding_manager;
+  g_autoptr (GArray) actions = NULL;
+  GHashTableIter iter;
+  gpointer value;
+  guint i;
+
+  actions = g_array_new (FALSE, FALSE, sizeof (guint));
+  keys->have_lost_releases = FALSE;
+  g_hash_table_iter_init (&iter, keys->key_bindings);
+  while (g_hash_table_iter_next (&iter, NULL, &value))
+    {
+      MetaKeyBinding *binding = value;
+      guint code = binding->release_keycode;
+
+      if (!binding->release_pending || code == 0 || code >= 256)
+        continue;
+
+      if (down)
+        {
+          /* still down: its release will go to a client */
+          if (down[code / 8] & (1 << (code % 8)))
+            {
+              binding->release_lost = TRUE;
+              keys->have_lost_releases = TRUE;
+              continue;
+            }
+        }
+      else if (!binding->release_lost || (int) code != keycode)
+        {
+          if (binding->release_lost)
+            keys->have_lost_releases = TRUE;
+          continue;
+        }
+
+      binding->release_pending = FALSE;
+      binding->release_lost = FALSE;
+      if (binding->handler == HANDLER ("external-grab"))
+        {
+          guint action = external_grab_action (keys, binding);
+          g_array_append_val (actions, action);
+        }
+    }
+
+  /* after the walk: a grabber may ungrab, changing the table */
+  for (i = 0; i < actions->len; i++)
+    g_signal_emit_by_name (display, "accelerator-deactivated",
+                           g_array_index (actions, guint, i), NULL,
+                           (guint) timestamp);
+}
+
+/* On X11, when a grab of Muffin's or the compositor's ends: a held
+ * binding's key released meanwhile went to the client the grab had, never
+ * here, and one still down will be released to a client too. The first are
+ * released now (an accelerator's grabber gets accelerator-deactivated), the
+ * others when the server reports their key's raw release. */
+void
+meta_keybindings_release_lifted_keys (MetaDisplay *display)
+{
+  MetaBackend *backend = meta_get_backend ();
+  char down[32];
+
+  if (!META_IS_BACKEND_X11 (backend))
+    return;
+
+  XQueryKeymap (meta_backend_x11_get_xdisplay (META_BACKEND_X11 (backend)), down);
+  release_lost_bindings (display, down, 0,
+                         meta_display_get_current_time_roundtrip (display));
+}
+
+/* X11: the server's raw release of @keycode, seen whatever the grabs */
+void
+meta_keybindings_process_raw_release (MetaDisplay *display,
+                                      guint        keycode,
+                                      guint32      timestamp)
+{
+  if (!display->key_binding_manager.have_lost_releases)
+    return;
+
+  release_lost_bindings (display, NULL, keycode, timestamp);
+}
+
+/* Runs the release of the binding held down on @event's key, if @event is
+ * that release (see META_KEY_BINDING_TRIGGER_RELEASE): also while the
+ * compositor or a window has the keyboard, which would otherwise leave the
+ * binding held for good. */
+gboolean
+meta_keybindings_process_pending_release (MetaDisplay     *display,
+                                          MetaWindow      *window,
+                                          ClutterKeyEvent *event)
+{
+  MetaKeyBindingManager *keys = &display->key_binding_manager;
+  MetaKeyBinding *binding;
+  gboolean handled = FALSE;
+
+  if (event->type != CLUTTER_KEY_RELEASE)
+    return FALSE;
+
+  /* every binding held down on that key (one may be from a lost release) */
+  while ((binding = get_release_pending_binding (keys,
+                                                 (xkb_keycode_t) event->hardware_keycode)))
+    {
+      meta_topic (META_DEBUG_KEYBINDINGS,
+                  "Running release handler for %s\n",
+                  binding->name);
+
+      binding->release_pending = FALSE;
+      if (window || !(binding->flags & META_KEY_BINDING_PER_WINDOW))
+        invoke_handler (display, binding->handler, window, event, binding);
+      handled = TRUE;
+    }
+
+  return handled;
 }
 
 static gboolean
@@ -2129,33 +2320,33 @@ process_event (MetaDisplay          *display,
 
   binding = get_keybinding (keys, &resolved_combo);
 
-  /* A release only for a binding that notifies on release (or a
-   * modifier-only binding) */
-  if (event->type == CLUTTER_KEY_RELEASE && !allow_release)
+  /* A tapped modifier's binding (the press went to the modifier handling,
+   * see process_special_modifier_key ()) runs on its release: an
+   * accelerator on a modifier alone is pressed and released then */
+  if (event->type == CLUTTER_KEY_RELEASE && allow_release && binding &&
+      !binding->release_pending &&
+      (binding->flags & META_KEY_BINDING_TRIGGER_RELEASE) &&
+      binding->handler == HANDLER ("external-grab") &&
+      !meta_compositor_filter_keybinding (display->compositor, binding) &&
+      !(display->focus_window &&
+        !((binding->flags | binding->handler->flags) & META_KEY_BINDING_NON_MASKABLE) &&
+        meta_window_shortcuts_inhibited (display->focus_window,
+                                         clutter_event_get_source_device ((ClutterEvent *) event))))
     {
-      if (!binding || !binding->release_pending)
-        binding = get_release_pending_binding (keys, keycode) ?: binding;
+      guint tap_action = external_grab_action (keys, binding);
 
-      if (binding && binding->release_pending)
-        {
-          meta_topic (META_DEBUG_KEYBINDINGS,
-                      "Running release handler for %s\n",
-                      binding->name);
+      display->allow_terminal_deactivation = TRUE;
 
-          invoke_handler (display, binding->handler, window, event, binding);
-          binding->release_pending = FALSE;
-          return TRUE;
-        }
-      else if (binding)
-        {
-          meta_topic (META_DEBUG_KEYBINDINGS,
-                      "Ignore release for handler %s\n",
-                      binding->name);
-          return FALSE;
-        }
-
-      return FALSE;
+      meta_display_accelerator_activate (display, tap_action, event);
+      meta_display_accelerator_deactivate (display, tap_action, event);
+      return TRUE;
     }
+
+  /* A release only for a modifier-only binding: a held binding's release
+   * was run before (meta_keybindings_process_pending_release (), by the key
+   * it was pressed with), and others go on to the client */
+  if (event->type == CLUTTER_KEY_RELEASE && !allow_release)
+    return FALSE;
 
   if (!binding ||
       (!window && binding->flags & META_KEY_BINDING_PER_WINDOW))
@@ -2173,7 +2364,7 @@ process_event (MetaDisplay          *display,
     goto not_found;
 
   if (display->focus_window &&
-      !(binding->handler->flags & META_KEY_BINDING_NON_MASKABLE))
+      !((binding->flags | binding->handler->flags) & META_KEY_BINDING_NON_MASKABLE))
     {
       ClutterInputDevice *source;
 
@@ -2207,19 +2398,61 @@ process_event (MetaDisplay          *display,
    */
   display->allow_terminal_deactivation = TRUE;
 
-  invoke_handler (display, binding->handler, window, event, binding);
-  if (!binding->release_pending &&
+  /* pressed again while held (its release was lost): the old hold ends */
+  if (event->type == CLUTTER_KEY_PRESS &&
+      !(event->flags & CLUTTER_EVENT_FLAG_REPEATED) &&
+      binding->release_pending)
+    {
+      binding->release_pending = FALSE;
+      if (binding->handler == HANDLER ("external-grab"))
+        {
+          meta_display_accelerator_deactivate (display,
+                                               external_grab_action (keys, binding),
+                                               event);
+          /* its grabber may have let go of it meanwhile */
+          binding = get_keybinding (keys, &resolved_combo);
+          if (!binding)
+            return TRUE;
+        }
+    }
+
+  /* armed before the handler runs, which may remove the binding */
+  if (event->type == CLUTTER_KEY_PRESS &&
+      !binding->release_pending &&
       ((binding->flags & META_KEY_BINDING_TRIGGER_RELEASE) != 0))
     {
       meta_topic (META_DEBUG_KEYBINDINGS,
                   "Preparing release for handler %s\n",
                   binding->name);
       binding->release_pending = TRUE;
+      binding->release_keycode = keycode;
+      binding->release_lost = FALSE;
     }
+
+  invoke_handler (display, binding->handler, window, event, binding);
 
   return TRUE;
 
  not_found:
+  /* The key pressed anew for something else (not repeating): a release
+   * still waited for on it was lost. Its binding is told it was let go
+   * (an accelerator's grabber gets accelerator-deactivated), so nothing
+   * stays held. */
+  if (event->type == CLUTTER_KEY_PRESS &&
+      !(event->flags & CLUTTER_EVENT_FLAG_REPEATED))
+    {
+      MetaKeyBinding *stale;
+
+      while ((stale = get_release_pending_binding (keys, keycode)))
+        {
+          stale->release_pending = FALSE;
+          if (stale->handler == HANDLER ("external-grab"))
+            meta_display_accelerator_deactivate (display,
+                                                 external_grab_action (keys, stale),
+                                                 event);
+        }
+    }
+
   meta_topic (META_DEBUG_KEYBINDINGS,
               "No handler found for this event in this binding table\n");
   return mouse_grab_move;
@@ -2409,6 +2642,23 @@ process_key_event (MetaDisplay     *display,
   gboolean keep_grab, mouse_grab_move;
   gboolean all_keys_grabbed;
   gboolean allow_key_up = FALSE;
+
+  /* A held binding's release, whatever else has the keyboard now (on X11
+   * with the device let go of, as below: a grabbed modifier's press may
+   * have frozen it) */
+  if (meta_keybindings_process_pending_release (display, window, event))
+    {
+      MetaBackend *backend = meta_get_backend ();
+
+      if (META_IS_BACKEND_X11 (backend))
+        XIAllowEvents (meta_backend_x11_get_xdisplay (META_BACKEND_X11 (backend)),
+                       clutter_input_device_get_device_id (event->device),
+                       XIAsyncDevice, event->time);
+      /* and passed on, as releases are: a client focused since the press
+       * has the key down (see "Let unhandled key release events be
+       * propagated") */
+      return FALSE;
+    }
 
   all_keys_grabbed = window ? window->all_keys_grabbed : FALSE;
   if (!all_keys_grabbed)
