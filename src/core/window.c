@@ -3799,6 +3799,48 @@ meta_window_unmaximize (MetaWindow        *window,
        */
       meta_window_frame_size_changed (window);
 
+      /* Maximized before it was shown, so its unmaximized size and position
+       * are made up: let the client choose its size rather than offering it
+       * one (a client keeps the floating size it was offered). Once the
+       * window is shown, it is also placed anew when the client has
+       * committed that size (meta_window_wayland_finish_move_resize ()).
+       * Before that, and in the unmaximize-maximize toggle of an early
+       * maximize (meta_window_wayland_finish_move_resize ()), it stays
+       * maximized. A window dragged out of maximized follows the pointer
+       * as before, and has a floating size of its own from then on. */
+      if (window->floating_size_unknown &&
+          !window->maximized_horizontally && !window->maximized_vertically)
+        {
+          gboolean shown =
+            window->mapped && !window->compositor_skip_size_change;
+          gboolean dragged =
+            meta_grab_op_is_moving (window->display->grab_op) &&
+            window->display->grab_window == window;
+
+          if (shown)
+            window->floating_size_unknown = FALSE;
+
+          if (!dragged)
+            {
+              if (shown)
+                window->placed = FALSE;
+
+              meta_window_recalc_features (window);
+              set_net_wm_state (window);
+#ifdef HAVE_WAYLAND
+              meta_window_wayland_configure_floating (window);
+#endif
+              if (!window->monitor->in_fullscreen)
+                meta_display_queue_check_fullscreen (window->display);
+
+              g_object_freeze_notify (G_OBJECT (window));
+              g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_MAXIMIZED_HORIZONTALLY]);
+              g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_MAXIMIZED_VERTICALLY]);
+              g_object_thaw_notify (G_OBJECT (window));
+              return;
+            }
+        }
+
       desired_rect = &window->saved_rect;
 
       /* Unmaximize to the saved_rect position in the direction(s)
