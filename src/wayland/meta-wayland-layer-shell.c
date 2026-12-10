@@ -1610,6 +1610,13 @@ meta_wayland_layer_surface_apply_state (MetaWaylandSurfaceRole  *surface_role,
           emit_layer_surface_signal (layer_surface, surface,
                                      LAYER_SHELL_SIGNAL_LAYER_SURFACE_MAPPED);
 
+          /* The commit that maps may also change the size-affecting state
+           * since the configure it answers - gtk-layer-shell sets a size of 0
+           * on an axis anchored to both edges only now - and needs a new
+           * configure for it, as a later commit would get (below) */
+          if (layer_surface_geometry_state_changed (&layer_surface->current, &old_state))
+            meta_wayland_layer_surface_send_configure_full (layer_surface, TRUE);
+
           focus_on_map (layer_surface);
         }
       else
