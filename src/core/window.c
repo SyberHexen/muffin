@@ -9873,6 +9873,26 @@ meta_window_is_overlay_layer_shell (MetaWindow *window)
 #endif
 }
 
+/* A layer surface on the TOP layer that takes the keyboard: an application
+ * window kept above the others (a drop-down terminal, a launcher), as opposed
+ * to a bar or panel. It stays above a fullscreen window and covers it the way
+ * a normal window above it does, like an X11 window kept above. */
+gboolean
+meta_window_is_app_layer_shell (MetaWindow *window)
+{
+#ifdef HAVE_WAYLAND
+  MetaWaylandLayerSurface *layer_surface =
+    meta_wayland_layer_surface_from_window (window);
+
+  return layer_surface &&
+         !meta_wayland_layer_surface_is_overlay (layer_surface) &&
+         window->type == META_WINDOW_DOCK &&
+         meta_wayland_layer_surface_wants_keyboard_focus (layer_surface);
+#else
+  return FALSE;
+#endif
+}
+
 gboolean
 meta_window_is_focus_async (MetaWindow *window)
 {

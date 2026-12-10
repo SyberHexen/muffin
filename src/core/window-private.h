@@ -949,6 +949,7 @@ gboolean meta_window_shortcuts_inhibited (MetaWindow         *window,
 gboolean meta_window_is_stackable (MetaWindow *window);
 gboolean meta_window_is_layer_shell (MetaWindow *window);
 gboolean meta_window_is_overlay_layer_shell (MetaWindow *window);
+gboolean meta_window_is_app_layer_shell (MetaWindow *window);
 gboolean meta_window_is_focus_async (MetaWindow *window);
 
 gboolean meta_window_calculate_bounds (MetaWindow *window,

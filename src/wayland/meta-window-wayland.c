@@ -999,8 +999,14 @@ meta_window_wayland_calculate_layer (MetaWindow *window)
         if (meta_window_is_overlay_layer_shell (window))
           return META_LAYER_DOCK;
 
-        if (window->wm_state_below ||
-            (window->monitor && window->monitor->in_fullscreen))
+        if (window->wm_state_below)
+          return META_LAYER_BOTTOM;
+
+        /* Only a bar or panel gives way to a fullscreen window; an
+         * application kept above (meta_window_is_app_layer_shell ()) stays
+         * above it, below the shell's own panels unlike OVERLAY. */
+        if (window->monitor && window->monitor->in_fullscreen &&
+            !meta_window_is_app_layer_shell (window))
           return META_LAYER_BOTTOM;
 
         return META_LAYER_DOCK;
