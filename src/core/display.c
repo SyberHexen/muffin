@@ -2088,6 +2088,9 @@ meta_display_end_grab_op (MetaDisplay *display,
 
   g_signal_emit (display, display_signals[GRAB_OP_END], 0,
                  display, grab_window, grab_op);
+
+  /* last: its handlers may start another grab */
+  meta_keybindings_release_lifted_keys (display);
 }
 
 /**

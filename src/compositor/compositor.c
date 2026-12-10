@@ -556,6 +556,9 @@ meta_end_modal_for_plugin (MetaCompositor *compositor,
   g_signal_emit_by_name (display, "grab-op-end",
                          meta_plugin_get_display (plugin),
                          grab_window, grab_op);
+
+  /* last: its handlers may start another grab */
+  meta_keybindings_release_lifted_keys (display);
 }
 
 static void

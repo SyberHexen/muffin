@@ -422,6 +422,13 @@ meta_display_handle_event (MetaDisplay        *display,
         }
     }
 
+  /* A held shortcut ends when its key comes up, also under a compositor
+   * grab (a menu, the lock screen), which gets the release as well */
+  if (display->event_route == META_EVENT_ROUTE_COMPOSITOR_GRAB &&
+      event->type == CLUTTER_KEY_RELEASE)
+    meta_keybindings_process_pending_release (display, window,
+                                              (ClutterKeyEvent *) event);
+
   /* For key events, it's important to enforce single-handling, or
    * we can get into a confused state. So if a keybinding is
    * handled (because it's one of our hot-keys, or because we are

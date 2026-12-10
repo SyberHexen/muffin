@@ -53,6 +53,7 @@
 #include "clutter/x11/clutter-x11.h"
 #include "compositor/compositor-private.h"
 #include "core/display-private.h"
+#include "core/keybindings-private.h"
 #include "meta/meta-cursor-tracker.h"
 #include "meta/util.h"
 
@@ -381,6 +382,14 @@ handle_host_xevent (MetaBackend *backend,
 
       if (meta_plugin_manager_xevent_filter (plugin_mgr, event))
         bypass_clutter = TRUE;
+
+      if (event->type == GenericEvent &&
+          event->xcookie.extension == priv->xinput_opcode &&
+          event->xcookie.data &&
+          ((XIEvent *) event->xcookie.data)->evtype == XI_RawKeyRelease)
+        meta_keybindings_process_raw_release (display,
+                                              ((XIRawEvent *) event->xcookie.data)->detail,
+                                              ((XIRawEvent *) event->xcookie.data)->time);
     }
 
   bypass_clutter = (meta_backend_x11_handle_host_xevent (x11, event) ||

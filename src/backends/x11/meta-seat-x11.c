@@ -1477,6 +1477,8 @@ meta_seat_x11_constructed (GObject *object)
   XISetMask (mask, XI_RawMotion);
   XISetMask (mask, XI_RawButtonPress);
   XISetMask (mask, XI_RawButtonRelease);
+  /* a held binding's key let go while a client has the keyboard */
+  XISetMask (mask, XI_RawKeyRelease);
 
   event_mask.deviceid = XIAllMasterDevices;
   event_mask.mask_len = sizeof (mask);
@@ -1734,6 +1736,10 @@ meta_seat_x11_translate_event (MetaSeatX11  *seat,
       translate_raw_event (seat, xevent);
       return FALSE;
     }
+
+  /* taken by Muffin's keybindings, nothing for Clutter */
+  if (cookie->evtype == XI_RawKeyRelease)
+    return FALSE;
 
   if (!(xi_event->evtype == XI_DeviceChanged ||
         xi_event->evtype == XI_PropertyEvent))
