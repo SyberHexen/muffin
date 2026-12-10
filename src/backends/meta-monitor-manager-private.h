@@ -244,6 +244,10 @@ struct _MetaMonitorManagerClass
   void (*tiled_monitor_removed) (MetaMonitorManager *,
                                  MetaMonitor        *);
 
+  /* the user applied a configuration: HDR is tried again on displays that
+   * refused it */
+  void (*forget_hdr_refusals) (MetaMonitorManager *);
+
   gboolean (*is_transform_handled) (MetaMonitorManager  *,
                                     MetaCrtc            *,
                                     MetaMonitorTransform);

@@ -1824,7 +1824,7 @@ meta_monitor_manager_handle_get_current_state (MetaDBusDisplayConfig *skeleton,
           g_variant_builder_add (&monitor_properties_builder, "{sv}",
                                  "color-mode",
                                  g_variant_new_uint32 (
-                                   meta_monitor_get_color_mode (monitor)));
+                                   meta_monitor_get_requested_color_mode (monitor)));
           g_variant_builder_add (&monitor_properties_builder, "{sv}",
                                  "supported-color-modes",
                                  g_variant_builder_end (&modes_builder));
@@ -2310,7 +2310,7 @@ create_monitor_config_from_variant (MetaMonitorManager *manager,
     }
   else
     {
-      color_mode = meta_monitor_get_color_mode (monitor);
+      color_mode = meta_monitor_get_requested_color_mode (monitor);
 #ifdef HAVE_WAYLAND
       /* The BT.2100 color mode HDR passthrough switched to is not the
        * configured one: keep the configuration in the default mode, or it
@@ -2771,6 +2771,11 @@ meta_monitor_manager_handle_apply_monitors_config (MetaDBusDisplayConfig *skelet
   if (manager->persistent_timeout_id &&
       method != META_MONITORS_CONFIG_METHOD_VERIFY)
     cancel_persistent_confirmation (manager);
+
+  /* Asked by the user: HDR is tried again where a display refused it */
+  if (method != META_MONITORS_CONFIG_METHOD_VERIFY &&
+      META_MONITOR_MANAGER_GET_CLASS (manager)->forget_hdr_refusals)
+    META_MONITOR_MANAGER_GET_CLASS (manager)->forget_hdr_refusals (manager);
 
   if (!meta_monitor_manager_apply_monitors_config (manager,
                                                    config,

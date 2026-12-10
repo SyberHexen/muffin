@@ -1537,6 +1537,16 @@ get_monitor_manager (void)
   return meta_backend_get_monitor_manager (meta_get_backend ());
 }
 
+/* The color mode the configuration asks of @monitor. Passthrough goes by it
+ * rather than the output's: an output that can't send HDR in its mode (see
+ * meta_kms_connector_prepare_hdr_signal ()) stays SDR when asked, and its
+ * configuration isn't taken for the user's. */
+static MetaOutputColorMode
+get_configured_color_mode (MetaMonitor *monitor)
+{
+  return meta_monitor_get_requested_color_mode (monitor);
+}
+
 static gboolean
 apply_passthrough (gpointer user_data)
 {
@@ -1577,14 +1587,16 @@ apply_passthrough (gpointer user_data)
       if (!monitor)
         continue;
 
-      current = meta_monitor_get_color_mode (monitor);
+      current = get_configured_color_mode (monitor);
 
       /* Switched back by someone else: no longer ours to undo */
       if (current == META_OUTPUT_COLOR_MODE_DEFAULT)
         g_hash_table_remove (passthrough.switched, connector);
 
+      /* not switched on where the display refuses HDR in its mode */
       if (wanted && current == META_OUTPUT_COLOR_MODE_DEFAULT &&
-          !g_hash_table_contains (passthrough.refused, connector))
+          !g_hash_table_contains (passthrough.refused, connector) &&
+          !meta_monitor_is_hdr_refused (monitor))
         target = META_OUTPUT_COLOR_MODE_BT2100;
       else if (!wanted && current == META_OUTPUT_COLOR_MODE_BT2100 &&
                g_hash_table_contains (passthrough.switched, connector))
@@ -1657,7 +1669,7 @@ meta_wayland_color_management_update_fullscreen (GHashTable *fullscreen_windows)
                                                              connector);
 
           if (!monitor ||
-              meta_monitor_get_color_mode (monitor) != META_OUTPUT_COLOR_MODE_BT2100)
+              get_configured_color_mode (monitor) != META_OUTPUT_COLOR_MODE_BT2100)
             g_hash_table_iter_remove (&iter);
         }
     }
@@ -1693,9 +1705,10 @@ meta_wayland_color_management_update_fullscreen (GHashTable *fullscreen_windows)
           if (!monitor_wanted)
             g_hash_table_remove (passthrough.refused, connector);
 
-          current = meta_monitor_get_color_mode (monitor);
+          current = get_configured_color_mode (monitor);
           if (monitor_wanted && current == META_OUTPUT_COLOR_MODE_DEFAULT &&
-              !g_hash_table_contains (passthrough.refused, connector))
+              !g_hash_table_contains (passthrough.refused, connector) &&
+              !meta_monitor_is_hdr_refused (monitor))
             switch_on = TRUE;
           else if (!monitor_wanted && current == META_OUTPUT_COLOR_MODE_BT2100 &&
                    g_hash_table_contains (passthrough.switched, connector))

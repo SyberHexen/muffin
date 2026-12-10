@@ -143,6 +143,10 @@ unsigned int meta_monitor_get_supported_color_modes (MetaMonitor *monitor);
 
 MetaOutputColorMode meta_monitor_get_color_mode (MetaMonitor *monitor);
 
+MetaOutputColorMode meta_monitor_get_requested_color_mode (MetaMonitor *monitor);
+
+gboolean meta_monitor_is_hdr_refused (MetaMonitor *monitor);
+
 gboolean meta_monitor_get_hdr_auto_switch (MetaMonitor *monitor);
 
 gboolean meta_monitor_is_vrr_capable (MetaMonitor *monitor);

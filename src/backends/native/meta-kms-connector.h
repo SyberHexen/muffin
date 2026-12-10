@@ -102,6 +102,35 @@ unsigned int meta_kms_connector_get_supported_color_formats (MetaKmsConnector *c
 gboolean meta_kms_connector_is_color_property (MetaKmsConnector *connector,
                                                uint32_t          prop_id);
 
+gboolean meta_kms_connector_is_hdr_signal (MetaKmsConnector *connector,
+                                           uint32_t          prop_id,
+                                           uint64_t          value);
+
+void meta_kms_connector_hdr_signal_refused (MetaKmsConnector      *connector,
+                                            const drmModeModeInfo *mode);
+
+gboolean meta_kms_connector_get_good_color_properties (MetaKmsConnector *connector,
+                                                       uint32_t         *rgb_range_prop_id,
+                                                       uint64_t         *rgb_range_value,
+                                                       uint32_t         *color_format_prop_id,
+                                                       uint64_t         *color_format_value);
+
+gboolean meta_kms_connector_is_hdr_refused_in_mode (MetaKmsConnector      *connector,
+                                                    const drmModeModeInfo *mode);
+
+void meta_kms_forget_hdr_refusals (void);
+
+gboolean meta_kms_connector_get_sdr_signal (MetaKmsConnector *connector,
+                                            uint32_t         *colorspace_prop_id,
+                                            uint64_t         *colorspace_value,
+                                            uint32_t         *hdr_metadata_prop_id);
+
+void meta_kms_connector_queue_reconfigure (MetaKmsConnector *connector);
+
+gboolean meta_kms_connector_prepare_hdr_signal (MetaKmsConnector      *connector,
+                                                int                    fd,
+                                                const drmModeModeInfo *mode);
+
 void meta_kms_connector_remember_color_properties_in_impl (MetaKmsConnector *connector,
                                                            int               fd);
 

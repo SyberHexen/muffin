@@ -415,6 +415,29 @@ meta_monitor_get_color_mode (MetaMonitor *monitor)
   return meta_monitor_get_main_output (monitor)->color_mode;
 }
 
+/* The color mode the configuration asks of @monitor: the one used, unless
+ * the display refuses HDR in its mode. What is reported and kept as the
+ * user's choice. */
+MetaOutputColorMode
+meta_monitor_get_requested_color_mode (MetaMonitor *monitor)
+{
+  MetaOutput *output = meta_monitor_get_main_output (monitor);
+
+  if (output->hdr_refused &&
+      output->requested_color_mode == META_OUTPUT_COLOR_MODE_BT2100 &&
+      (output->supported_color_modes & (1u << META_OUTPUT_COLOR_MODE_BT2100)))
+    return META_OUTPUT_COLOR_MODE_BT2100;
+
+  return output->color_mode;
+}
+
+/* Whether the display refuses HDR in @monitor's mode */
+gboolean
+meta_monitor_is_hdr_refused (MetaMonitor *monitor)
+{
+  return meta_monitor_get_main_output (monitor)->hdr_refused;
+}
+
 /* Whether HDR passthrough may switch @monitor to the BT.2100 color mode */
 gboolean
 meta_monitor_get_hdr_auto_switch (MetaMonitor *monitor)

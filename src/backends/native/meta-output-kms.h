@@ -31,6 +31,10 @@ void meta_output_kms_set_power_save_mode (MetaOutput    *output,
                                           uint64_t       dpms_state,
                                           MetaKmsUpdate *kms_update);
 
+gboolean meta_output_kms_prepare_hdr_signal (MetaOutput *output);
+
+void meta_output_kms_update_hdr_refused (MetaOutput *output);
+
 void meta_output_kms_set_color_properties (MetaOutput    *output,
                                            MetaKmsUpdate *kms_update);
 

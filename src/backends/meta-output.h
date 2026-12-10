@@ -113,6 +113,10 @@ struct _MetaOutput
   unsigned int supported_color_formats;
   MetaOutputColorMode color_mode;
   unsigned int supported_color_modes;
+  /* The color mode the configuration asks for, which may not be the one
+   * used: the display refuses HDR in its mode (hdr_refused) */
+  MetaOutputColorMode requested_color_mode;
+  gboolean hdr_refused;
 
   /* Variable refresh rate: whether the sink can take it, and when to use it */
   gboolean vrr_capable;
