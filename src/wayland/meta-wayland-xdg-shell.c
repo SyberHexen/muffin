@@ -895,10 +895,19 @@ meta_wayland_xdg_toplevel_apply_state (MetaWaylandSurfaceRole  *surface_role,
 
   if (!surface->buffer_ref->buffer && xdg_surface_priv->first_buffer_attached)
     {
+      surface->unmapped_by_client = TRUE;
       meta_wayland_xdg_surface_reset (xdg_surface);
       meta_wayland_actor_surface_queue_frame_callbacks (actor_surface,
                                                         pending);
       return;
+    }
+
+  /* mapped again after its client hid it: back in the taskbar before it
+   * is shown (it may ask for attention then) */
+  if (surface->buffer_ref->buffer && surface->unmapped_by_client)
+    {
+      surface->unmapped_by_client = FALSE;
+      meta_window_recalc_features (window);
     }
 
   surface_role_class =
@@ -1027,6 +1036,10 @@ meta_wayland_xdg_toplevel_reset (MetaWaylandXdgSurface *xdg_surface)
   meta_wayland_actor_surface_reset_actor (META_WAYLAND_ACTOR_SURFACE (surface_role));
   window = meta_window_wayland_new (meta_get_display (), surface);
   meta_wayland_shell_surface_set_window (shell_surface, window);
+  /* a window its client hid: not left in the taskbar (nothing else works
+   * out its features before it is mapped again) */
+  if (surface->unmapped_by_client)
+    meta_window_recalc_features (window);
 
   xdg_surface_class->reset (xdg_surface);
 }
@@ -1925,6 +1938,8 @@ meta_wayland_xdg_surface_assigned (MetaWaylandSurfaceRole *surface_role)
     META_WAYLAND_SURFACE_ROLE_CLASS (meta_wayland_xdg_surface_parent_class);
   surface_role_class->assigned (surface_role);
 
+  /* a new role starts out as a new window, not a hidden one */
+  surface->unmapped_by_client = FALSE;
   meta_wayland_xdg_surface_reset (xdg_surface);
 }
 
