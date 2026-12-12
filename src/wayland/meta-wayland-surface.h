@@ -176,6 +176,12 @@ struct _MetaWaylandSurface
 
   MetaCrtc *scanout_candidate;
 
+  /* Its client unmapped it (committed no buffer) after it was shown, as
+   * some clients do to hide a window to the tray: the window Muffin keeps
+   * for it is no window anyone can see or switch to until it is mapped
+   * again, and skips the taskbar and pager until then. */
+  gboolean unmapped_by_client;
+
   /*
    * Not to be confused with ->scale above, which is the buffer scale the
    * client set. These two are what the compositor last told the client, and

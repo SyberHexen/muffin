@@ -858,6 +858,17 @@ meta_window_wayland_map (MetaWindow *window)
 }
 
 static void
+meta_window_wayland_get_default_skip_hints (MetaWindow *window,
+                                            gboolean   *skip_taskbar_out,
+                                            gboolean   *skip_pager_out)
+{
+  gboolean hidden = window->surface && window->surface->unmapped_by_client;
+
+  *skip_taskbar_out = hidden;
+  *skip_pager_out = hidden;
+}
+
+static void
 meta_window_wayland_unmap (MetaWindow *window)
 {
 }
@@ -960,6 +971,7 @@ meta_window_wayland_class_init (MetaWindowWaylandClass *klass)
   window_class->are_updates_frozen = meta_window_wayland_are_updates_frozen;
   window_class->calculate_layer = meta_window_wayland_calculate_layer;
   window_class->map = meta_window_wayland_map;
+  window_class->get_default_skip_hints = meta_window_wayland_get_default_skip_hints;
   window_class->unmap = meta_window_wayland_unmap;
   window_class->is_focus_async = meta_window_wayland_is_focus_async;
   window_class->update_icon = meta_window_wayland_update_icon;
