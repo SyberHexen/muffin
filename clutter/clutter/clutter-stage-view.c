@@ -1090,6 +1090,21 @@ clutter_stage_view_take_scanout (ClutterStageView *view)
   return g_steal_pointer (&priv->next_scanout);
 }
 
+/**
+ * clutter_stage_view_peek_scanout: (skip)
+ *
+ * Returns: (transfer none): the client buffer the view is about to show
+ *   instead of a painted frame, if any
+ */
+CoglScanout *
+clutter_stage_view_peek_scanout (ClutterStageView *view)
+{
+  ClutterStageViewPrivate *priv =
+    clutter_stage_view_get_instance_private (view);
+
+  return priv->next_scanout;
+}
+
 static void
 clutter_stage_view_get_property (GObject    *object,
                                  guint       prop_id,

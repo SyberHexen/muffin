@@ -1491,6 +1491,8 @@ clutter_stage_cogl_redraw (ClutterStageWindow *stage_window)
           view_priv->next_presentation_time = -1;
         }
 
+      clutter_stage_before_paint_view (stage_cogl->wrapper, view);
+
       scanout = clutter_stage_view_take_scanout (view);
       if (scanout)
         clutter_stage_cogl_scanout_view (stage_cogl, view, scanout);

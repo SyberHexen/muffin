@@ -42,6 +42,8 @@ void                clutter_stage_paint_view             (ClutterStage          
 
 void                clutter_stage_emit_before_update     (ClutterStage          *stage);
 void                clutter_stage_emit_before_paint      (ClutterStage          *stage);
+void                clutter_stage_before_paint_view      (ClutterStage          *stage,
+                                                          ClutterStageView      *view);
 void                clutter_stage_emit_after_paint       (ClutterStage          *stage);
 void                clutter_stage_emit_after_update      (ClutterStage          *stage);
 
