@@ -43,6 +43,9 @@
 #define PRIVATE_OWNER_FROM_FIELD(TypeName, field_ptr, field_name) \
   (TypeName *)((guint8 *)(field_ptr) - G_PRIVATE_OFFSET (TypeName, field_name))
 
+/* Frames whose GPU work is still running when the next one is recorded */
+#define MAX_PENDING_FRAMES 2
+
 #define CURSOR_META_SIZE(width, height) \
   (sizeof (struct spa_meta_cursor) + \
    sizeof (struct spa_meta_bitmap) + width * height * 4)
@@ -72,6 +75,40 @@ typedef struct _MetaPipeWireSource
   struct pw_loop *pipewire_loop;
 } MetaPipeWireSource;
 
+/* An offscreen a frame for a memory buffer is recorded into, and the pixel
+ * buffer it is read back into */
+typedef struct _MetaScreenCastReadback
+{
+  CoglFramebuffer *framebuffer;
+  CoglPixelBuffer *pixel_buffer;
+  CoglBitmap *bitmap;
+  int width;
+  int height;
+  int stride;
+  gboolean in_use;
+} MetaScreenCastReadback;
+
+/* A recorded frame queued to PipeWire once the GPU has drawn it */
+typedef struct _MetaScreenCastPendingFrame
+{
+  MetaScreenCastStreamSrc *src;
+  struct pw_buffer *buffer;
+  CoglFramebuffer *framebuffer;
+  CoglFenceClosure *fence;
+  MetaScreenCastReadback *readback;
+
+  /* The readback, mapped while it is copied into the buffer */
+  const uint8_t *pixels;
+  size_t size;
+  /* The copy is running (under copy_mutex) */
+  gboolean copying;
+  /* Dropped while copying: freed once the copy is done */
+  gboolean abandoned;
+  /* In its buffer (or dropped), waiting for the frames before it */
+  gboolean ready;
+  gboolean drawn;
+} MetaScreenCastPendingFrame;
+
 typedef struct _MetaScreenCastStreamSrcPrivate
 {
   MetaScreenCastStream *stream;
@@ -95,6 +132,12 @@ typedef struct _MetaScreenCastStreamSrcPrivate
   guint follow_up_frame_source_id;
 
   GHashTable *dmabuf_handles;
+
+  MetaScreenCastReadback readbacks[MAX_PENDING_FRAMES];
+  GList *pending_frames;
+  gboolean record_after_pending_frames;
+  GMutex copy_mutex;
+  GCond copy_cond;
 
   int stream_width;
   int stream_height;
@@ -426,19 +469,155 @@ maybe_record_cursor (MetaScreenCastStreamSrc *src,
   g_assert_not_reached ();
 }
 
+static void
+clear_readback (MetaScreenCastReadback *readback)
+{
+  g_clear_pointer (&readback->bitmap, cogl_object_unref);
+  g_clear_pointer (&readback->pixel_buffer, cogl_object_unref);
+  g_clear_pointer (&readback->framebuffer, cogl_object_unref);
+}
+
+/* An offscreen of the stream's size and a pixel buffer to read it back into,
+ * not in use by a pending frame */
+static MetaScreenCastReadback *
+acquire_readback (MetaScreenCastStreamSrc  *src,
+                  GError                  **error)
+{
+  MetaScreenCastStreamSrcPrivate *priv =
+    meta_screen_cast_stream_src_get_instance_private (src);
+  CoglContext *cogl_context =
+    clutter_backend_get_cogl_context (clutter_get_default_backend ());
+  MetaScreenCastReadback *readback = NULL;
+  int width = priv->video_format.size.width;
+  int height = priv->video_format.size.height;
+  int stride = priv->video_stride;
+  CoglTexture2D *texture;
+  CoglOffscreen *offscreen;
+  unsigned int i;
+
+  for (i = 0; i < G_N_ELEMENTS (priv->readbacks); i++)
+    {
+      if (!priv->readbacks[i].in_use)
+        {
+          readback = &priv->readbacks[i];
+          break;
+        }
+    }
+
+  if (!readback)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_BUSY,
+                   "No free readback buffer");
+      return NULL;
+    }
+
+  if (readback->framebuffer &&
+      readback->width == width &&
+      readback->height == height &&
+      readback->stride == stride)
+    return readback;
+
+  clear_readback (readback);
+
+  texture = cogl_texture_2d_new_with_size (cogl_context, width, height);
+  cogl_primitive_texture_set_auto_mipmap (COGL_PRIMITIVE_TEXTURE (texture),
+                                          FALSE);
+  if (!cogl_texture_allocate (COGL_TEXTURE (texture), error))
+    {
+      cogl_object_unref (texture);
+      return NULL;
+    }
+
+  offscreen = cogl_offscreen_new_with_texture (COGL_TEXTURE (texture));
+  cogl_object_unref (texture);
+  if (!cogl_framebuffer_allocate (COGL_FRAMEBUFFER (offscreen), error))
+    {
+      cogl_object_unref (offscreen);
+      return NULL;
+    }
+
+  readback->framebuffer = COGL_FRAMEBUFFER (offscreen);
+  readback->pixel_buffer = cogl_pixel_buffer_new (cogl_context,
+                                                  stride * height,
+                                                  NULL);
+  /* The stream's BGRx, in memory order */
+  readback->bitmap =
+    cogl_bitmap_new_from_buffer (COGL_BUFFER (readback->pixel_buffer),
+                                 COGL_PIXEL_FORMAT_BGRA_8888_PRE,
+                                 width, height,
+                                 stride,
+                                 0);
+  readback->width = width;
+  readback->height = height;
+  readback->stride = stride;
+
+  return readback;
+}
+
+/*
+ * do_record_frame:
+ * @framebuffer: (out) (transfer none): where the frame is drawn, if it is
+ *   only drawn when the GPU is done with it
+ * @readback: (out) (transfer none): where a frame for a memory buffer is
+ *   read back into, to copy into the buffer once the GPU is done with it
+ *
+ * Frames are recorded on the GPU, without waiting for it: a frame's GPU
+ * work is done some time after the compositor submitted it, and waiting
+ * for that (and for the work queued before it, like the monitors' frames)
+ * would hold up the compositor.  A frame for a memory buffer is drawn
+ * into an offscreen and read back into a pixel buffer, both on the GPU.
+ */
 static gboolean
 do_record_frame (MetaScreenCastStreamSrc  *src,
                  struct spa_buffer        *spa_buffer,
                  uint8_t                  *data,
+                 CoglFramebuffer         **framebuffer,
+                 MetaScreenCastReadback  **readback,
                  GError                  **error)
 {
   MetaScreenCastStreamSrcPrivate *priv =
     meta_screen_cast_stream_src_get_instance_private (src);
 
+  *framebuffer = NULL;
+  *readback = NULL;
+
   if (spa_buffer->datas[0].data ||
       spa_buffer->datas[0].type == SPA_DATA_MemFd)
     {
-      return meta_screen_cast_stream_src_record_to_buffer (src, data, error);
+      g_autoptr (GError) readback_error = NULL;
+      MetaScreenCastReadback *memory_readback;
+
+      memory_readback = acquire_readback (src, &readback_error);
+      if (!memory_readback)
+        {
+          g_debug ("Recording screen cast frame on the CPU: %s",
+                   readback_error->message);
+          return meta_screen_cast_stream_src_record_to_buffer (src, data,
+                                                               error);
+        }
+
+      cogl_framebuffer_clear4f (memory_readback->framebuffer,
+                                COGL_BUFFER_BIT_COLOR,
+                                0.0, 0.0, 0.0, 0.0);
+      if (!meta_screen_cast_stream_src_record_to_framebuffer (src,
+                                                              memory_readback->framebuffer,
+                                                              error))
+        return FALSE;
+
+      if (!cogl_framebuffer_read_pixels_into_bitmap (memory_readback->framebuffer,
+                                                     0, 0,
+                                                     COGL_READ_PIXELS_COLOR_BUFFER,
+                                                     memory_readback->bitmap))
+        {
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                       "Failed to read back the frame");
+          return FALSE;
+        }
+
+      memory_readback->in_use = TRUE;
+      *framebuffer = memory_readback->framebuffer;
+      *readback = memory_readback;
+      return TRUE;
     }
   else if (spa_buffer->datas[0].type == SPA_DATA_DmaBuf)
     {
@@ -448,14 +627,336 @@ do_record_frame (MetaScreenCastStreamSrc  *src,
       CoglFramebuffer *dmabuf_fbo =
         cogl_dma_buf_handle_get_framebuffer (dmabuf_handle);
 
-      return meta_screen_cast_stream_src_record_to_framebuffer (src,
-                                                                dmabuf_fbo,
-                                                                error);
+      if (!meta_screen_cast_stream_src_record_to_framebuffer (src,
+                                                              dmabuf_fbo,
+                                                              error))
+        return FALSE;
+
+      *framebuffer = dmabuf_fbo;
+      return TRUE;
     }
 
   g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
                "Unknown SPA buffer type %u", spa_buffer->datas[0].type);
   return FALSE;
+}
+
+static void maybe_schedule_follow_up_frame (MetaScreenCastStreamSrc *src,
+                                            int64_t                  timeout_us);
+
+/*
+ * queue_ready_frames:
+ *
+ * Hands the buffers of the frames that are done back to PipeWire, in the
+ * order they were recorded: a frame that finishes before an older one
+ * (its copy was quicker, or it only moved the cursor) waits for it, so the
+ * consumer never ends on an older frame or cursor position.
+ */
+static void
+queue_ready_frames (MetaScreenCastStreamSrc *src)
+{
+  MetaScreenCastStreamSrcPrivate *priv =
+    meta_screen_cast_stream_src_get_instance_private (src);
+  gboolean drawn = FALSE;
+
+  while (priv->pending_frames)
+    {
+      MetaScreenCastPendingFrame *frame = priv->pending_frames->data;
+
+      if (!frame->ready)
+        break;
+
+      priv->pending_frames = g_list_remove (priv->pending_frames, frame);
+
+      if (priv->pipewire_stream)
+        pw_stream_queue_buffer (priv->pipewire_stream, frame->buffer);
+
+      drawn |= frame->drawn;
+      g_free (frame);
+    }
+
+  /* A frame was skipped while this one was pending */
+  if (drawn && priv->record_after_pending_frames)
+    {
+      priv->record_after_pending_frames = FALSE;
+      maybe_schedule_follow_up_frame (src, 0);
+    }
+}
+
+/*
+ * finish_pending_frame:
+ * @drawn: whether the frame is in its buffer, or it is dropped
+ *
+ * Hands the frame's buffer back to PipeWire, once the frames before it are
+ * done too.
+ */
+static void
+finish_pending_frame (MetaScreenCastPendingFrame *frame,
+                      gboolean                    drawn)
+{
+  struct spa_buffer *spa_buffer = frame->buffer->buffer;
+
+  if (frame->readback)
+    {
+      if (frame->pixels)
+        cogl_buffer_unmap (COGL_BUFFER (frame->readback->pixel_buffer));
+      frame->pixels = NULL;
+      frame->readback->in_use = FALSE;
+      frame->readback = NULL;
+    }
+
+  if (!drawn)
+    spa_buffer->datas[0].chunk->size = 0;
+
+  frame->ready = TRUE;
+  frame->drawn = drawn;
+
+  queue_ready_frames (frame->src);
+}
+
+static void
+copy_in_thread (GTask        *task,
+                gpointer      source_object,
+                gpointer      task_data,
+                GCancellable *cancellable)
+{
+  MetaScreenCastPendingFrame *frame = task_data;
+  MetaScreenCastStreamSrcPrivate *priv =
+    meta_screen_cast_stream_src_get_instance_private (frame->src);
+  struct spa_buffer *spa_buffer = frame->buffer->buffer;
+
+  memcpy (spa_buffer->datas[0].data, frame->pixels, frame->size);
+
+  g_mutex_lock (&priv->copy_mutex);
+  frame->copying = FALSE;
+  g_cond_broadcast (&priv->copy_cond);
+  g_mutex_unlock (&priv->copy_mutex);
+
+  g_task_return_boolean (task, TRUE);
+}
+
+static void
+on_copy_done (GObject      *source_object,
+              GAsyncResult *result,
+              gpointer      user_data)
+{
+  MetaScreenCastPendingFrame *frame = user_data;
+
+  if (frame->abandoned)
+    {
+      g_free (frame);
+      return;
+    }
+
+  finish_pending_frame (frame, TRUE);
+}
+
+/* Copies the frame read back into its buffer, in a thread: a frame is
+ * megabytes, which would hold up the compositor for a millisecond or more */
+static gboolean
+start_copy (MetaScreenCastPendingFrame  *frame,
+            GError                     **error)
+{
+  CoglBuffer *buffer = COGL_BUFFER (frame->readback->pixel_buffer);
+  struct spa_buffer *spa_buffer = frame->buffer->buffer;
+  GTask *task;
+
+  frame->size = MIN (spa_buffer->datas[0].maxsize,
+                     cogl_buffer_get_size (buffer));
+  frame->pixels = cogl_buffer_map_range (buffer, 0, frame->size,
+                                         COGL_BUFFER_ACCESS_READ, 0,
+                                         error);
+  if (!frame->pixels)
+    return FALSE;
+
+  frame->copying = TRUE;
+
+  task = g_task_new (NULL, NULL, on_copy_done, frame);
+  g_task_set_task_data (task, frame, NULL);
+  g_task_run_in_thread (task, copy_in_thread);
+  g_object_unref (task);
+
+  return TRUE;
+}
+
+static void
+on_frame_drawn (CoglFence *fence,
+                gpointer   user_data)
+{
+  MetaScreenCastPendingFrame *frame = user_data;
+  g_autoptr (GError) error = NULL;
+
+  /* Cogl frees the closure after this */
+  frame->fence = NULL;
+
+  if (!frame->readback)
+    {
+      finish_pending_frame (frame, TRUE);
+      return;
+    }
+
+  if (!start_copy (frame, &error))
+    {
+      g_warning ("Failed to read back screen cast frame: %s",
+                 error->message);
+      finish_pending_frame (frame, FALSE);
+    }
+}
+
+static void
+add_pending_frame (MetaScreenCastStreamSrc *src,
+                   struct pw_buffer        *buffer,
+                   CoglFramebuffer         *framebuffer,
+                   MetaScreenCastReadback  *readback)
+{
+  MetaScreenCastStreamSrcPrivate *priv =
+    meta_screen_cast_stream_src_get_instance_private (src);
+  MetaScreenCastPendingFrame *frame;
+
+  frame = g_new0 (MetaScreenCastPendingFrame, 1);
+  frame->src = src;
+  frame->buffer = buffer;
+  frame->framebuffer = framebuffer;
+  frame->readback = readback;
+  priv->pending_frames = g_list_append (priv->pending_frames, frame);
+
+  frame->fence = cogl_framebuffer_add_fence_callback (framebuffer,
+                                                      on_frame_drawn,
+                                                      frame);
+  if (!frame->fence)
+    {
+      /* Without fences, wait for the GPU */
+      cogl_framebuffer_finish (framebuffer);
+      on_frame_drawn (NULL, frame);
+    }
+}
+
+/* A buffer with nothing to wait for (only the cursor moved, or the frame
+ * failed), queued behind the pending frames to keep the order */
+static void
+add_ready_frame (MetaScreenCastStreamSrc *src,
+                 struct pw_buffer        *buffer)
+{
+  MetaScreenCastStreamSrcPrivate *priv =
+    meta_screen_cast_stream_src_get_instance_private (src);
+  MetaScreenCastPendingFrame *frame;
+
+  frame = g_new0 (MetaScreenCastPendingFrame, 1);
+  frame->src = src;
+  frame->buffer = buffer;
+  frame->ready = TRUE;
+  priv->pending_frames = g_list_append (priv->pending_frames, frame);
+}
+
+/* The frames the GPU still draws or that are still copied */
+static unsigned int
+count_frames_in_flight (MetaScreenCastStreamSrc *src)
+{
+  MetaScreenCastStreamSrcPrivate *priv =
+    meta_screen_cast_stream_src_get_instance_private (src);
+  unsigned int n = 0;
+  GList *l;
+
+  for (l = priv->pending_frames; l; l = l->next)
+    {
+      MetaScreenCastPendingFrame *frame = l->data;
+
+      if (!frame->ready)
+        n++;
+    }
+
+  return n;
+}
+
+/*
+ * drop_pending_frames:
+ * @buffer: (nullable): the buffer PipeWire is taking away, or %NULL for
+ *   all frames (their buffers are handed back empty)
+ */
+static void
+drop_pending_frames (MetaScreenCastStreamSrc *src,
+                     struct pw_buffer        *buffer)
+{
+  MetaScreenCastStreamSrcPrivate *priv =
+    meta_screen_cast_stream_src_get_instance_private (src);
+  GList *l;
+
+  l = priv->pending_frames;
+  while (l)
+    {
+      MetaScreenCastPendingFrame *frame = l->data;
+
+      l = l->next;
+
+      if (buffer && frame->buffer != buffer)
+        continue;
+
+      if (frame->ready)
+        {
+          /* Nothing runs for it any more */
+          priv->pending_frames = g_list_remove (priv->pending_frames, frame);
+          if (!buffer)
+            {
+              frame->buffer->buffer->datas[0].chunk->size = 0;
+              if (priv->pipewire_stream)
+                pw_stream_queue_buffer (priv->pipewire_stream,
+                                        frame->buffer);
+            }
+          g_free (frame);
+          continue;
+        }
+
+      if (frame->fence)
+        cogl_framebuffer_cancel_fence_callback (frame->framebuffer,
+                                                frame->fence);
+      frame->fence = NULL;
+
+      if (frame->pixels)
+        {
+          /* The buffer's memory can't go while the copy writes to it */
+          g_mutex_lock (&priv->copy_mutex);
+          while (frame->copying)
+            g_cond_wait (&priv->copy_cond, &priv->copy_mutex);
+          g_mutex_unlock (&priv->copy_mutex);
+
+          cogl_buffer_unmap (COGL_BUFFER (frame->readback->pixel_buffer));
+          frame->pixels = NULL;
+        }
+
+      if (buffer)
+        {
+          /* PipeWire is taking the buffer away: don't hand it back */
+          if (frame->readback)
+            frame->readback->in_use = FALSE;
+          priv->pending_frames = g_list_remove (priv->pending_frames, frame);
+          if (frame->copying || frame->size)
+            frame->abandoned = TRUE;
+          else
+            g_free (frame);
+        }
+      else
+        {
+          gboolean copy_started = frame->size != 0;
+          struct spa_buffer *spa_buffer = frame->buffer->buffer;
+
+          if (frame->readback)
+            frame->readback->in_use = FALSE;
+          spa_buffer->datas[0].chunk->size = 0;
+          priv->pending_frames = g_list_remove (priv->pending_frames, frame);
+          if (priv->pipewire_stream)
+            pw_stream_queue_buffer (priv->pipewire_stream, frame->buffer);
+          if (copy_started)
+            frame->abandoned = TRUE;
+          else
+            g_free (frame);
+        }
+    }
+
+  /* Frames that waited for a dropped one can go now */
+  if (buffer)
+    queue_ready_frames (src);
+
+  priv->record_after_pending_frames = FALSE;
 }
 
 gboolean
@@ -505,6 +1006,8 @@ meta_screen_cast_stream_src_maybe_record_frame (MetaScreenCastStreamSrc  *src,
   struct pw_buffer *buffer;
   struct spa_buffer *spa_buffer;
   uint8_t *data = NULL;
+  CoglFramebuffer *framebuffer = NULL;
+  MetaScreenCastReadback *readback = NULL;
   uint64_t now_us;
   g_autoptr (GError) error = NULL;
 
@@ -533,6 +1036,14 @@ meta_screen_cast_stream_src_maybe_record_frame (MetaScreenCastStreamSrc  *src,
   if (!priv->pipewire_stream)
     return;
 
+  /* Don't queue up more GPU work than the consumer takes frames */
+  if (!(flags & META_SCREEN_CAST_RECORD_FLAG_CURSOR_ONLY) &&
+      count_frames_in_flight (src) >= MAX_PENDING_FRAMES)
+    {
+      priv->record_after_pending_frames = TRUE;
+      return;
+    }
+
   buffer = pw_stream_dequeue_buffer (priv->pipewire_stream);
   if (!buffer)
     return;
@@ -549,7 +1060,8 @@ meta_screen_cast_stream_src_maybe_record_frame (MetaScreenCastStreamSrc  *src,
   if (!(flags & META_SCREEN_CAST_RECORD_FLAG_CURSOR_ONLY))
     {
       g_clear_handle_id (&priv->follow_up_frame_source_id, g_source_remove);
-      if (do_record_frame (src, spa_buffer, data, &error))
+      if (do_record_frame (src, spa_buffer, data,
+                           &framebuffer, &readback, &error))
         {
           struct spa_meta_region *spa_meta_video_crop;
 
@@ -593,7 +1105,12 @@ meta_screen_cast_stream_src_maybe_record_frame (MetaScreenCastStreamSrc  *src,
 
   priv->last_frame_timestamp_us = now_us;
 
-  pw_stream_queue_buffer (priv->pipewire_stream, buffer);
+  if (framebuffer)
+    add_pending_frame (src, buffer, framebuffer, readback);
+  else if (priv->pending_frames)
+    add_ready_frame (src, buffer);
+  else
+    pw_stream_queue_buffer (priv->pipewire_stream, buffer);
 }
 
 static gboolean
@@ -625,6 +1142,7 @@ meta_screen_cast_stream_src_disable (MetaScreenCastStreamSrc *src)
   META_SCREEN_CAST_STREAM_SRC_GET_CLASS (src)->disable (src);
 
   g_clear_handle_id (&priv->follow_up_frame_source_id, g_source_remove);
+  drop_pending_frames (src, NULL);
 
   priv->is_enabled = FALSE;
 }
@@ -810,6 +1328,8 @@ on_stream_remove_buffer (void             *data,
     meta_screen_cast_stream_src_get_instance_private (src);
   struct spa_buffer *spa_buffer = buffer->buffer;
   struct spa_data *spa_data = spa_buffer->datas;
+
+  drop_pending_frames (src, buffer);
 
   if (spa_data[0].type == SPA_DATA_DmaBuf)
     {
@@ -1071,10 +1591,17 @@ meta_screen_cast_stream_src_finalize (GObject *object)
   MetaScreenCastStreamSrcPrivate *priv =
     meta_screen_cast_stream_src_get_instance_private (src);
 
+  unsigned int i;
+
   if (meta_screen_cast_stream_src_is_enabled (src))
     meta_screen_cast_stream_src_disable (src);
 
+  drop_pending_frames (src, NULL);
   g_clear_pointer (&priv->pipewire_stream, pw_stream_destroy);
+  g_mutex_clear (&priv->copy_mutex);
+  g_cond_clear (&priv->copy_cond);
+  for (i = 0; i < G_N_ELEMENTS (priv->readbacks); i++)
+    clear_readback (&priv->readbacks[i]);
   g_clear_pointer (&priv->dmabuf_handles, g_hash_table_destroy);
   g_clear_pointer (&priv->pipewire_core, pw_core_disconnect);
   g_clear_pointer (&priv->pipewire_context, pw_context_destroy);
@@ -1133,6 +1660,8 @@ meta_screen_cast_stream_src_init (MetaScreenCastStreamSrc *src)
   priv->dmabuf_handles =
     g_hash_table_new_full (NULL, NULL, NULL,
                            (GDestroyNotify) cogl_dma_buf_handle_free);
+  g_mutex_init (&priv->copy_mutex);
+  g_cond_init (&priv->copy_cond);
 }
 
 static void

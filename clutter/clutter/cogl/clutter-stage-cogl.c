@@ -839,6 +839,8 @@ clutter_stage_cogl_redraw (ClutterStageWindow *stage_window)
       if (!clutter_stage_view_has_redraw_clip (view))
         continue;
 
+      clutter_stage_before_paint_view (stage_cogl->wrapper, view);
+
       scanout = clutter_stage_view_take_scanout (view);
       if (scanout)
         {

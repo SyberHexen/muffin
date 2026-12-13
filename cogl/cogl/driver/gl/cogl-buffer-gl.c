@@ -57,6 +57,15 @@
 #ifndef GL_READ_ONLY
 #define GL_READ_ONLY 0x88B8
 #endif
+#ifndef GL_STREAM_READ
+#define GL_STREAM_READ 0x88E1
+#endif
+#ifndef GL_STATIC_READ
+#define GL_STATIC_READ 0x88E5
+#endif
+#ifndef GL_DYNAMIC_READ
+#define GL_DYNAMIC_READ 0x88E9
+#endif
 #ifndef GL_WRITE_ONLY
 #define GL_WRITE_ONLY 0x88B9
 #endif
@@ -93,7 +102,24 @@ _cogl_buffer_gl_destroy (CoglBuffer *buffer)
 static GLenum
 update_hints_to_gl_enum (CoglBuffer *buffer)
 {
-  /* usage hint is always DRAW for now */
+  /* A pixel buffer first bound to pack pixels into is a destination for
+   * cogl_framebuffer_read_pixels_into_bitmap(), read back by the CPU: one
+   * for drawing gets memory the CPU reads slowly, or that the driver has
+   * to copy out of (and wait for) when it is mapped */
+  if (buffer->last_target == COGL_BUFFER_BIND_TARGET_PIXEL_PACK)
+    {
+      switch (buffer->update_hint)
+        {
+        case COGL_BUFFER_UPDATE_HINT_STATIC:
+          return GL_STATIC_READ;
+        case COGL_BUFFER_UPDATE_HINT_DYNAMIC:
+          return GL_DYNAMIC_READ;
+        case COGL_BUFFER_UPDATE_HINT_STREAM:
+          return GL_STREAM_READ;
+        }
+    }
+
+  /* otherwise the usage hint is always DRAW for now */
   switch (buffer->update_hint)
     {
     case COGL_BUFFER_UPDATE_HINT_STATIC:

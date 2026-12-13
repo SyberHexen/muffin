@@ -985,6 +985,25 @@ clutter_stage_emit_before_paint (ClutterStage *stage)
   g_signal_emit (stage, stage_signals[BEFORE_PAINT], 0);
 }
 
+/*
+ * clutter_stage_before_paint_view:
+ * @stage: a #ClutterStage
+ * @view: a #ClutterStageView about to be drawn
+ *
+ * Called for each view drawn in a stage update before it is drawn, whether
+ * it is painted or shows a client buffer directly (a scanout), which is
+ * not painted at all.
+ */
+void
+clutter_stage_before_paint_view (ClutterStage     *stage,
+                                 ClutterStageView *view)
+{
+  ClutterStageClass *klass = CLUTTER_STAGE_GET_CLASS (stage);
+
+  if (klass->before_paint_view)
+    klass->before_paint_view (stage, view);
+}
+
 void
 clutter_stage_emit_after_paint (ClutterStage *stage)
 {
