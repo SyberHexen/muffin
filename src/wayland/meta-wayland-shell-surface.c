@@ -28,6 +28,7 @@
 #include "compositor/meta-window-actor-wayland.h"
 #include "wayland/meta-wayland-actor-surface.h"
 #include "wayland/meta-wayland-buffer.h"
+#include "wayland/meta-wayland-decoration.h"
 #include "wayland/meta-wayland-layer-shell.h"
 #include "wayland/meta-wayland-subsurface.h"
 #include "wayland/meta-wayland-surface.h"
@@ -158,6 +159,8 @@ meta_wayland_shell_surface_set_window (MetaWaylandShellSurface *shell_surface,
   g_assert (!priv->window);
 
   priv->window = window;
+
+  meta_wayland_decoration_window_created (surface);
 
   surface_actor = meta_wayland_surface_get_actor (surface);
   if (surface_actor)

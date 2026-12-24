@@ -506,6 +506,31 @@ meta_wayland_decoration_init (MetaWaylandCompositor *compositor)
 }
 
 /*
+ * A window came for @surface: give it the decorations a server-decoration
+ * object asked for before it existed. GTK creates that object, and asks for
+ * server-side decorations, on the bare surface, before giving it the
+ * xdg_toplevel role, so there was no window to decorate yet (xdg-decoration
+ * objects only come for a toplevel).
+ */
+void
+meta_wayland_decoration_window_created (MetaWaylandSurface *surface)
+{
+  GList *l;
+
+  if (!META_IS_WAYLAND_XDG_TOPLEVEL (surface->role))
+    return;
+
+  for (l = server_decorations; l; l = l->next)
+    {
+      MetaWaylandServerDecoration *decoration = l->data;
+
+      if (decoration->surface == surface &&
+          decoration->sent_mode == ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER)
+        set_server_decorated (surface, TRUE);
+    }
+}
+
+/*
  * The frame UI came (@available) or is about to go with the X11 display:
  * switch the windows that leave their decorations to Muffin over, to frames
  * or to drawing their own. Going away, this runs before the frame UI is
