@@ -23,3 +23,5 @@
 
 void meta_wayland_decoration_init (MetaWaylandCompositor *compositor);
 void meta_wayland_decoration_x11_frames_changed (gboolean available);
+
+void meta_wayland_decoration_window_created (MetaWaylandSurface *surface);
