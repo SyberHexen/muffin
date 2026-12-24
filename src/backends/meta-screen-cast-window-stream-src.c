@@ -329,7 +329,14 @@ screen_cast_window_damaged (MetaWindowActor               *actor,
   MetaScreenCastStreamSrc *src = META_SCREEN_CAST_STREAM_SRC (window_src);
   MetaScreenCastRecordFlag flags;
 
-  flags = META_SCREEN_CAST_RECORD_FLAG_NONE;
+  /* A window that isn't painted (minimized, on another workspace, faded
+   * out) would be recorded as an empty frame: keep the last one */
+  if (clutter_actor_is_mapped (CLUTTER_ACTOR (actor)) &&
+      clutter_actor_get_opacity (CLUTTER_ACTOR (actor)) > 0)
+    flags = META_SCREEN_CAST_RECORD_FLAG_NONE;
+  else
+    flags = META_SCREEN_CAST_RECORD_FLAG_CURSOR_ONLY;
+
   meta_screen_cast_stream_src_maybe_record_frame (src, flags);
 }
 
