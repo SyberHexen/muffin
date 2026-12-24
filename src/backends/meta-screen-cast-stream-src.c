@@ -85,6 +85,10 @@ typedef struct _MetaScreenCastStreamSrcPrivate
   gboolean emit_closed_after_dispatch;
 
   struct pw_stream *pipewire_stream;
+
+  /* Room for cursor metadata in the buffer being recorded */
+  size_t cursor_meta_size;
+
   struct spa_hook pipewire_stream_listener;
   uint32_t node_id;
 
@@ -337,11 +341,15 @@ meta_screen_cast_stream_src_set_cursor_sprite_metadata (MetaScreenCastStreamSrc 
                                                         int                      y,
                                                         float                    scale)
 {
+  MetaScreenCastStreamSrcPrivate *priv =
+    meta_screen_cast_stream_src_get_instance_private (src);
   CoglTexture *cursor_texture;
   struct spa_meta_bitmap *spa_meta_bitmap;
   int hotspot_x, hotspot_y;
   int texture_width, texture_height;
   int bitmap_width, bitmap_height;
+  size_t max_pixels;
+  float pixels;
   uint8_t *bitmap_data;
   GError *error = NULL;
 
@@ -366,14 +374,30 @@ meta_screen_cast_stream_src_set_cursor_sprite_metadata (MetaScreenCastStreamSrc 
   spa_meta_bitmap->format = SPA_VIDEO_FORMAT_RGBA;
   spa_meta_bitmap->offset = sizeof (struct spa_meta_bitmap);
 
+  texture_width = cogl_texture_get_width (cursor_texture);
+  texture_height = cogl_texture_get_height (cursor_texture);
+
+  /* The bitmap has to fit in the room the buffer has for the metadata
+   * (see CURSOR_META_SIZE ()): a larger cursor (a game's own, or a big one
+   * at a high scale) would be written past the end of it. Shrink it. */
+  max_pixels = (priv->cursor_meta_size - CURSOR_META_SIZE (0, 0)) / 4;
+  pixels = (float) texture_width * scale * texture_height * scale;
+  if (pixels > max_pixels)
+    scale *= sqrtf (max_pixels / pixels) * 0.999f;
+
+  bitmap_width = texture_width * scale;
+  bitmap_height = texture_height * scale;
+  if (bitmap_width <= 0 || bitmap_height <= 0)
+    {
+      meta_screen_cast_stream_src_set_empty_cursor_sprite_metadata (src,
+                                                                    spa_meta_cursor,
+                                                                    x, y);
+      return;
+    }
+
   meta_cursor_sprite_get_hotspot (cursor_sprite, &hotspot_x, &hotspot_y);
   spa_meta_cursor->hotspot.x = (int32_t) roundf (hotspot_x * scale);
   spa_meta_cursor->hotspot.y = (int32_t) roundf (hotspot_y * scale);
-
-  texture_width = cogl_texture_get_width (cursor_texture);
-  texture_height = cogl_texture_get_height (cursor_texture);
-  bitmap_width = texture_width * scale;
-  bitmap_height = texture_height * scale;
 
   spa_meta_bitmap->size.width = bitmap_width;
   spa_meta_bitmap->size.height = bitmap_height;
@@ -399,12 +423,18 @@ static void
 add_cursor_metadata (MetaScreenCastStreamSrc *src,
                      struct spa_buffer       *spa_buffer)
 {
-  struct spa_meta_cursor *spa_meta_cursor;
+  MetaScreenCastStreamSrcPrivate *priv =
+    meta_screen_cast_stream_src_get_instance_private (src);
+  struct spa_meta *spa_meta;
 
-  spa_meta_cursor = spa_buffer_find_meta_data (spa_buffer, SPA_META_Cursor,
-                                               sizeof (*spa_meta_cursor));
-  if (spa_meta_cursor)
-    meta_screen_cast_stream_src_set_cursor_metadata (src, spa_meta_cursor);
+  /* Every cursor metadata written has at least the cursor and bitmap
+   * headers, the empty one included. */
+  spa_meta = spa_buffer_find_meta (spa_buffer, SPA_META_Cursor);
+  if (!spa_meta || spa_meta->size < CURSOR_META_SIZE (0, 0))
+    return;
+
+  priv->cursor_meta_size = spa_meta->size;
+  meta_screen_cast_stream_src_set_cursor_metadata (src, spa_meta->data);
 }
 
 static void
