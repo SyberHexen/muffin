@@ -1965,6 +1965,12 @@ meta_seat_x11_translate_event (MetaSeatX11  *seat,
             else
               event->scroll.direction = CLUTTER_SCROLL_RIGHT;
 
+            /* A real wheel click (not one emulated from smooth scroll
+             * valuators, which come as smooth events of their own): Wayland
+             * clients only get discrete events from wheel sources */
+            if (!(xev->flags & XIPointerEmulated))
+              event->scroll.scroll_source = CLUTTER_SCROLL_SOURCE_WHEEL;
+
             event->scroll.stage = stage;
 
             event->scroll.time = xev->time;
