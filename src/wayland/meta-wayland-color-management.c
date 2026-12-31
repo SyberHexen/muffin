@@ -19,7 +19,10 @@
 
 /*
  * A subset of wp_color_management_v1: parametric image descriptions with
- * the named primaries and transfer functions advertised below, and the
+ * the named transfer functions advertised below, named primaries or any
+ * given as chromaticities, target color volumes within or beyond the
+ * primary one (which compositing keeps, clipping only at the output), and
+ * the
  * Windows scRGB and BT.2100 ones. The descriptions let clients tell Muffin
  * what their content is, which it converts to the colors windows are
  * composited in (see meta-color-transform.c), and let it tell clients what
@@ -51,7 +54,12 @@ struct _MetaWaylandColorDescription
   uint64_t id;
 
   uint32_t tf;
+  /* Named primaries, or 0 for primaries given as chromaticities; a set
+   * given so that equals a named one is taken as that one */
   uint32_t primaries;
+  /* The primaries' chromaticities, x and y of red, green, blue and white,
+   * times 1000000 */
+  int32_t primaries_xy[8];
 
   /* Primary color volume, in cd/m² */
   double min_lum;
@@ -105,6 +113,8 @@ typedef struct
 {
   uint32_t tf;
   uint32_t primaries;
+  gboolean has_primaries_xy;
+  int32_t primaries_xy[8];
   gboolean has_luminances;
   double min_lum;
   double max_lum;
@@ -148,6 +158,65 @@ get_named_primaries (uint32_t primaries)
     default:
       return NULL;
     }
+}
+
+/* The named primaries @xy are, if any */
+static uint32_t
+find_named_primaries (const int32_t xy[8])
+{
+  static const uint32_t named[] = {
+    WP_COLOR_MANAGER_V1_PRIMARIES_SRGB,
+    WP_COLOR_MANAGER_V1_PRIMARIES_DISPLAY_P3,
+    WP_COLOR_MANAGER_V1_PRIMARIES_BT2020,
+  };
+  size_t i;
+
+  for (i = 0; i < G_N_ELEMENTS (named); i++)
+    {
+      if (memcmp (get_named_primaries (named[i]), xy, sizeof (int32_t) * 8) == 0)
+        return named[i];
+    }
+
+  return 0;
+}
+
+/* Whether the point (@x, @y) is inside the triangle @t (x and y of three
+ * corners), not on or near an edge */
+static gboolean
+is_inside_triangle (const double t[6],
+                    double       x,
+                    double       y)
+{
+  double area, a, b, c;
+
+  area = (t[2] - t[0]) * (t[5] - t[1]) - (t[4] - t[0]) * (t[3] - t[1]);
+  if (fabs (area) < 1e-6)
+    return FALSE;
+
+  /* Barycentric weights of the point, all positive inside */
+  a = ((t[2] - x) * (t[5] - y) - (t[4] - x) * (t[3] - y)) / area;
+  b = ((t[4] - x) * (t[1] - y) - (t[0] - x) * (t[5] - y)) / area;
+  c = ((t[0] - x) * (t[3] - y) - (t[2] - x) * (t[1] - y)) / area;
+
+  return a > 1e-4 && b > 1e-4 && c > 1e-4;
+}
+
+/* Whether colors can be converted from the primaries @xy to BT.709: the
+ * three primaries span a triangle, and the white is inside it and inside
+ * BT.709's (the conversion keeps the white, with BT.709's primaries
+ * around it; a white on or beyond an edge leaves no matrix) */
+static gboolean
+are_usable_primaries (const int32_t xy[8])
+{
+  static const double bt709[6] = { 0.64, 0.33, 0.30, 0.60, 0.15, 0.06 };
+  double p[8];
+  int i;
+
+  for (i = 0; i < 8; i++)
+    p[i] = xy[i] / 1000000.0;
+
+  return is_inside_triangle (p, p[6], p[7]) &&
+         is_inside_triangle (bt709, p[6], p[7]);
 }
 
 static gboolean
@@ -210,6 +279,9 @@ color_description_new (uint32_t tf,
   description->id = next_description_id++;
   description->tf = tf;
   description->primaries = primaries;
+  if (primaries)
+    memcpy (description->primaries_xy, get_named_primaries (primaries),
+            sizeof (description->primaries_xy));
   get_default_luminances (tf,
                           &description->min_lum,
                           &description->max_lum,
@@ -272,8 +344,6 @@ meta_wayland_color_description_get_conversion (MetaWaylandColorDescription *desc
                                                float                       *unit_nits,
                                                float                       *unit_relative)
 {
-  const int32_t *primaries;
-
   if (!description)
     return FALSE;
 
@@ -301,10 +371,7 @@ meta_wayland_color_description_get_conversion (MetaWaylandColorDescription *desc
       return FALSE;
     }
 
-  primaries = get_named_primaries (description->primaries);
-  if (!primaries)
-    return FALSE;
-  meta_color_transform_get_to_bt709 (primaries, to_bt709);
+  meta_color_transform_get_to_bt709 (description->primaries_xy, to_bt709);
 
   *unit_nits = description->linear_unit;
   *unit_relative = description->reference_lum > 0 ?
@@ -378,14 +445,15 @@ static void
 send_information (struct wl_resource          *info_resource,
                   MetaWaylandColorDescription *description)
 {
-  const int32_t *p = get_named_primaries (description->primaries);
+  const int32_t *p = description->primaries_xy;
   const int32_t *t;
 
   wp_image_description_info_v1_send_primaries (info_resource,
                                                p[0], p[1], p[2], p[3],
                                                p[4], p[5], p[6], p[7]);
-  wp_image_description_info_v1_send_primaries_named (info_resource,
-                                                     description->primaries);
+  if (description->primaries)
+    wp_image_description_info_v1_send_primaries_named (info_resource,
+                                                       description->primaries);
   wp_image_description_info_v1_send_tf_named (info_resource, description->tf);
   wp_image_description_info_v1_send_luminances (info_resource,
                                                 (uint32_t) (description->min_lum * 10000.0 + 0.5),
@@ -826,7 +894,7 @@ creator_params_create (struct wl_client   *client,
   ParametricCreator *creator = wl_resource_get_user_data (resource);
   g_autoptr (MetaWaylandColorDescription) description = NULL;
 
-  if (!creator->tf || !creator->primaries)
+  if (!creator->tf || (!creator->primaries && !creator->has_primaries_xy))
     {
       wl_resource_post_error (resource,
                               WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INCOMPLETE_SET,
@@ -834,7 +902,19 @@ creator_params_create (struct wl_client   *client,
       return;
     }
 
+  if (creator->has_primaries_xy && !are_usable_primaries (creator->primaries_xy))
+    {
+      /* Nothing could be converted from them */
+      create_image_description (client, wl_resource_get_version (resource),
+                                id, NULL, FALSE);
+      wl_resource_destroy (resource);
+      return;
+    }
+
   description = color_description_new (creator->tf, creator->primaries);
+  if (creator->has_primaries_xy)
+    memcpy (description->primaries_xy, creator->primaries_xy,
+            sizeof (description->primaries_xy));
 
   if (creator->has_luminances)
     {
@@ -912,7 +992,7 @@ creator_params_set_primaries_named (struct wl_client   *client,
 {
   ParametricCreator *creator = wl_resource_get_user_data (resource);
 
-  if (creator->primaries)
+  if (creator->primaries || creator->has_primaries_xy)
     {
       wl_resource_post_error (resource,
                               WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_ALREADY_SET,
@@ -943,9 +1023,25 @@ creator_params_set_primaries (struct wl_client   *client,
                               int32_t             w_x,
                               int32_t             w_y)
 {
-  wl_resource_post_error (resource,
-                          WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_UNSUPPORTED_FEATURE,
-                          "set_primaries is not supported");
+  ParametricCreator *creator = wl_resource_get_user_data (resource);
+  const int32_t xy[8] = { r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y };
+
+  if (creator->primaries || creator->has_primaries_xy)
+    {
+      wl_resource_post_error (resource,
+                              WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_ALREADY_SET,
+                              "the primaries are already set");
+      return;
+    }
+
+  /* A named set given as chromaticities is that set, so that it is
+   * treated as such (HDR10 passthrough, video planes) */
+  creator->primaries = find_named_primaries (xy);
+  if (!creator->primaries)
+    {
+      creator->has_primaries_xy = TRUE;
+      memcpy (creator->primaries_xy, xy, sizeof (creator->primaries_xy));
+    }
 }
 
 static void
@@ -1298,9 +1394,13 @@ color_manager_bind (struct wl_client *client,
   wp_color_manager_v1_send_supported_feature (resource,
                                               WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC);
   wp_color_manager_v1_send_supported_feature (resource,
+                                              WP_COLOR_MANAGER_V1_FEATURE_SET_PRIMARIES);
+  wp_color_manager_v1_send_supported_feature (resource,
                                               WP_COLOR_MANAGER_V1_FEATURE_SET_LUMINANCES);
   wp_color_manager_v1_send_supported_feature (resource,
                                               WP_COLOR_MANAGER_V1_FEATURE_SET_MASTERING_DISPLAY_PRIMARIES);
+  wp_color_manager_v1_send_supported_feature (resource,
+                                              WP_COLOR_MANAGER_V1_FEATURE_EXTENDED_TARGET_VOLUME);
   wp_color_manager_v1_send_supported_feature (resource,
                                               WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_SCRGB);
   if (version >= WP_COLOR_MANAGER_V1_CREATE_WINDOWS_BT2100_SINCE_VERSION)

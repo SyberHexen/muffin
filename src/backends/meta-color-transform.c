@@ -502,8 +502,9 @@ rgb_to_xyz (const double p[8],
  * @primaries: x, y of red, green, blue and white, times 1000000
  * @to_bt709: (out): linear RGB in @primaries to linear BT.709, row major
  *
- * The white points are taken to be the same (D65), as they are for every
- * named set of primaries clients can use.
+ * The viewer is adapted to the white point of @primaries, so it is taken
+ * to be BT.709's: white stays white (the named sets of primaries clients
+ * can use are D65 already, a set given as chromaticities may not be).
  */
 void
 meta_color_transform_get_to_bt709 (const int32_t primaries[8],
@@ -512,14 +513,19 @@ meta_color_transform_get_to_bt709 (const int32_t primaries[8],
   static const double bt709[8] = {
     0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290,
   };
-  double p[8], src[3][3], dst[3][3], inv[3][3], det;
+  double p[8], d[8], src[3][3], dst[3][3], inv[3][3], det;
   int i, j, k;
 
   for (i = 0; i < 8; i++)
     p[i] = primaries[i] / 1000000.0;
 
+  for (i = 0; i < 6; i++)
+    d[i] = bt709[i];
+  d[6] = p[6];
+  d[7] = p[7];
+
   rgb_to_xyz (p, src);
-  rgb_to_xyz (bt709, dst);
+  rgb_to_xyz (d, dst);
 
   det = dst[0][0] * (dst[1][1] * dst[2][2] - dst[1][2] * dst[2][1]) -
         dst[0][1] * (dst[1][0] * dst[2][2] - dst[1][2] * dst[2][0]) +
